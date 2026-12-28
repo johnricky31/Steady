@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Steady</title>
+  <meta name="description" content="A self-care and discipline routine with proof.">
+  <meta name="theme-color" content="#4b4bc8">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Steady">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon-192.png">
+  <link rel="apple-touch-icon" href="icons/icon-180.png">
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <main id="main"><p class="loading">Loading…</p></main>
+
+  <nav>
+    <button data-action="goto" data-view="today"><span>☀︎</span>Today</button>
+    <button data-action="goto" data-view="habits"><span>☰</span>Habits</button>
+    <button data-action="goto" data-view="schedule"><span>◷</span>Schedule</button>
+    <button data-action="goto" data-view="week"><span>▦</span>Week</button>
+    <button data-action="goto" data-view="more"><span>⋯</span>More</button>
+  </nav>
+
+  <dialog id="modal"></dialog>
+  <div id="toast" role="status" aria-live="polite"></div>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
