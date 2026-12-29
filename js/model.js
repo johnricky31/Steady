@@ -5,14 +5,14 @@
 import { db } from "./db.js";
 
 export const AREAS = {
-  mind: { label: "Mind", color: "#5b5bd6" },
-  body: { label: "Body", color: "#e8772e" },
-  hygiene: { label: "Hygiene", color: "#1aa0c4" },
-  home: { label: "Room & Home", color: "#8a6a4f" },
-  nutrition: { label: "Nutrition", color: "#2f9e5b" },
-  social: { label: "Social", color: "#d6457a" },
-  rest: { label: "Rest", color: "#7d55c7" },
-  work: { label: "Skills & Work", color: "#3d7bd9" },
+  mind: { label: "Mind" },
+  body: { label: "Body" },
+  hygiene: { label: "Hygiene" },
+  home: { label: "Room & Home" },
+  nutrition: { label: "Nutrition" },
+  social: { label: "Social" },
+  rest: { label: "Rest" },
+  work: { label: "Skills & Work" },
 };
 
 export const PROOF_TYPES = {
@@ -90,13 +90,19 @@ function habit(title, area, opts = {}) {
 
 export function starterState() {
   const job = { id: uid(), name: "Part-time job (3 to 11 PM)", wake: "07:00", sleep: "00:00" };
-  const free = { id: uid(), name: "After the job", wake: "06:00", sleep: "22:30" };
+  const free = { id: uid(), name: "School only", wake: "06:00", sleep: "22:30" };
+  const exam = { id: uid(), name: "Exam week", wake: "06:00", sleep: "22:30", size: "S" };
+  const rest = { id: uid(), name: "Rest day", wake: "07:30", sleep: "22:30", size: "M" };
   const w = (minutes) => ({ mode: "wake", minutes });
   const s = (minutes) => ({ mode: "sleep", minutes });
   return {
     version: 1,
-    settings: { activeProfileId: job.id, createdAt: Date.now() },
-    profiles: [job, free],
+    settings: { activeProfileId: job.id, createdAt: Date.now() }, // the rest comes from normalize()
+    blocks: [], // busy time: { id, name, kind: class|work|other, days: [0-6], start, end, online }
+    tasks: [], // schoolwork: { id, title, subject, kind, due, dueTime, minutes, log: { dayKey: minutes }, done, createdAt }
+    plans: [], // personal plans on one date: { id, title, date, allDay, start, end, online (at home), travel }
+    reviews: {}, // dayKey -> true when that day's class review is done
+    profiles: [job, free, exam, rest],
     habits: [
       habit("Make the bed", "home", { label: "BED", time: w(10), followUp: 0, prompt: "" }),
       habit("Stretch 10 min", "body", { label: "STRETCH", time: w(20), followUp: 180, proof: "selfie", prompt: "Which stretches did you do?" }),
@@ -119,6 +125,95 @@ export function starterState() {
   };
 }
 
+/** Fill in fields that older saves and backups do not have yet. */
+export function normalize(data) {
+  data.blocks ||= [];
+  data.tasks ||= [];
+  data.plans ||= [];
+  data.reviews ||= {};
+  data.settings = { travelMin: 90, bufferMin: 15, readyMin: 60, lunchMin: 45, studyMin: 60, studyMax: 180, sleepGoal: 480, dayEnd: "03:00", semStart: "", semEnd: "", ...data.settings };
+  data.settings.jeep = { name: "STEADY", paint: "red", ...data.settings.jeep };
+  for (const h of data.habits) if (!h.sizes) {
+    h.sizes = defaultSizes(h);
+    h.title = h.title.replace(/\s+\d+\s*min\b/i, ""); // the length lives in the sizes now
+  }
+  return data;
+}
+
+// ---------- three sizes per habit ----------
+
+export const SIZES = { F: "Full", S: "Short", M: "Minimum" };
+const TINY = { BED: "Pull up the blanket", STRETCH: "One deep stretch", SHOWER: "Wash your face", VITAMINS: "Take them with water", EXERCISE: "Ten squats", "DEEP CLEAN": "Clear one surface", WATER: "Drink one glass", READ: "Read one page", PEOPLE: "Send one real message", ARTICLE: "Read the first paragraph", CODE: "Open the project, fix one line", TIDY: "Put away five things", BATH: "Brush your teeth", REFLECT: "Write one sentence" };
+
+export function defaultSizes(h) {
+  const full = h.durationMin || guessMinutes(h);
+  return {
+    F: { what: "", min: full },
+    S: { what: "", min: full >= 10 ? Math.round(full / 2 / 5) * 5 : Math.max(2, Math.ceil(full / 2)) },
+    M: { what: TINY[h.label] || "Just start it", min: full <= 5 ? 1 : 2 },
+  };
+}
+
+/** Which size a habit has on a date: your own pick, then a hard day, then a comeback after a miss, then the mode's size. */
+export function sizeFor(h, date) {
+  const key = dayKey(date), log = S().logs.find((l) => l.habitId === h.id && l.date === key);
+  if (log && log.size) return log.size;
+  const o = overrideFor(date) || {};
+  if (o.size && o.size[h.id]) return o.size[h.id];
+  if (o.hard || comeback(h, date)) return "M";
+  return profileFor(date).size || "F";
+}
+export const lenOn = (h, date) => h.sizes[sizeFor(h, date)].min;
+
+/** True when the last time this habit was due, it was missed. Only matters today. */
+export function comeback(h, date) {
+  if (dayKey(date) !== dayKey(currentDay()) || h.cadence.type === "weekly") return false;
+  for (let i = 1; i <= 8; i++) {
+    const d = addDays(date, -i);
+    if (h.createdAt && dayKey(d) < dayKey(new Date(h.createdAt))) return false;
+    if (wasDue(h, d)) return !isDone(h, d);
+  }
+  return false;
+}
+
+/** What was due is written down each day, so editing a habit never rewrites the past. */
+export function wasDue(h, date) {
+  const e = S().days[dayKey(date)];
+  return e && e.due ? e.due.includes(h.id) : isDue(h, date);
+}
+export function snapshotToday() {
+  const d = currentDay(), key = dayKey(d);
+  S().days[key] = { date: key, ...S().days[key], due: S().habits.filter((h) => h.cadence.type !== "weekly" && isDue(h, d)).map((h) => h.id) };
+}
+
+/** Done days out of due days, looking back. Today only counts once it is done. */
+export function consistency(h, days = 30) {
+  const today = currentDay(), out = [];
+  for (let i = days - 1; i >= 0; i--) {
+    const d = addDays(today, -i);
+    if (h.createdAt && dayKey(d) < dayKey(new Date(h.createdAt))) { out.push(null); continue; }
+    const did = isDone(h, d);
+    out.push(did ? 1 : h.cadence.type === "weekly" || !wasDue(h, d) || i === 0 ? null : 0);
+  }
+  if (h.cadence.type === "weekly") {
+    const due = Math.max(1, Math.round((h.cadence.times * out.length) / 7)), done = out.filter((x) => x === 1).length;
+    return { list: out, due: Math.max(due, done), done };
+  }
+  const real = out.filter((x) => x !== null);
+  return { list: out, due: real.length, done: real.filter(Boolean).length };
+}
+
+/** After two weeks: 80% or more offers a bigger habit, under 50% a smaller one. You decide. */
+export function offerFor(h) {
+  if (!h.active || h.cadence.type === "weekly" || dayDiff(dayKey(new Date(h.createdAt || 0)), dayKey(currentDay())) < 14) return null;
+  if (h.offerAt && dayDiff(h.offerAt, dayKey(currentDay())) < 14) return null;
+  const c = consistency(h, 14), pct = c.done / c.due, now = h.sizes.F.min;
+  if (c.due < 4) return null;
+  if (pct >= 0.8 && now >= 10) return { up: true, ...c, to: now + Math.max(5, Math.round((now * 0.25) / 5) * 5) };
+  if (pct < 0.5 && now > 5) return { up: false, ...c, to: h.sizes.S.min };
+  return null;
+}
+
 // ---------- persistence ----------
 
 export const state = { data: null };
@@ -130,7 +225,7 @@ export async function load() {
   } catch (e) {
     console.warn("load failed", e);
   }
-  state.data = data || starterState();
+  state.data = normalize(data || starterState());
   if (!data) await save();
   return state.data;
 }
@@ -157,21 +252,444 @@ export function profileFor(date) {
   return S().profiles.find((p) => p.id === id) || S().profiles[0];
 }
 
-/** wake and sleep in minutes from that day's midnight (sleep may be > 1440). */
+/** Wake and sleep in minutes from that day's midnight (sleep may be > 1440).
+ *  A time the user set always wins. Otherwise wake moves earlier when the first class needs it. */
 export function dayBounds(date) {
-  const p = profileFor(date);
-  const o = overrideFor(date) || {};
-  const wake = toMin(o.wake || p.wake);
-  let sleep = toMin(o.sleep || p.sleep);
-  if (sleep <= wake) sleep += 1440;
-  return { wake, sleep, profile: p };
+  const p = profileFor(date), { usualWake, own } = usual(date);
+  let { sleep } = usual(date);
+  let wake = usualWake;
+  if (!own) {
+    wake += lateBy(addDays(date, -1)); // sleep in after a late night, if the morning allows it
+    if (S().settings.readyMin > 0) wake = Math.min(wake, latestWake(date));
+  }
+  wake = Math.max(0, wake);
+  if (!(overrideFor(date) || {}).sleep) sleep += lateBy(date);
+  return { wake, sleep, profile: p, wakeMoved: wake !== usualWake, usualWake, own };
 }
 
+/** The user's normal wake and sleep: this date, then this weekday, then the mode. */
+function usual(date) {
+  const p = profileFor(date), o = overrideFor(date) || {}, d = (p.days || {})[date.getDay()] || {};
+  const usualWake = toMin(o.wake || d.wake || p.wake);
+  let sleep = toMin(o.sleep || d.sleep || p.sleep);
+  if (sleep <= usualWake) sleep += 1440;
+  return { usualWake, sleep, own: !!(o.wake || d.wake) };
+}
+
+/** The latest you can wake and still get ready, travel and arrive early. */
+export function latestWake(date) {
+  const { readyMin } = S().settings;
+  return Math.min(1440, ...blocksFor(date).filter((b) => b.online).map((b) => b.from - readyMin), ...tripsFor(date).map((t) => t.from - t.before - readyMin));
+}
+
+/** Minutes a late plan or shift pushes bedtime back, with time to get home and ready for bed. */
+function lateBy(date) {
+  const { sleep } = usual(date);
+  return Math.max(0, ...blocksFor(date).map((b) => Math.min(b.to + (b.online ? 0 : b.travel) + 45, 1740) - sleep));
+}
+
+/** Tonight's sleep against the goal. It suggests, it never decides. */
+export function sleepPlan(date) {
+  const goal = S().settings.sleepGoal, bed = dayBounds(date).sleep, up = dayBounds(addDays(date, 1)).wake + 1440;
+  const home = Math.max(0, ...blocksFor(date).map((b) => b.to + (b.online ? 0 : b.travel)));
+  const best = Math.max(up - goal, home + 30); // half an hour between the door and the pillow
+  return { bed, up, hours: up - bed, best, most: up - Math.max(home + 30, up - goal), short: up - bed < goal - 15, possible: home + 30 <= up - goal };
+}
+
+// ---------- classes and other busy time ----------
+
+export const plansOn = (key) => S().plans.filter((p) => p.date === key).sort((a, b) => (b.allDay ? 1 : 0) - (a.allDay ? 1 : 0) || a.start.localeCompare(b.start));
+/** A whole-day plan pauses habits and study, and never counts as a miss. */
+export const isDayOff = (date) => plansOn(dayKey(date)).some((p) => p.allDay);
+
+/** Busy blocks on a date, sorted, with from/to in minutes. Classes only count inside the semester dates. */
+export function blocksFor(date) {
+  const o = overrideFor(date);
+  const key = dayKey(date);
+  const { semStart, semEnd, travelMin, bufferMin } = S().settings;
+  const plans = plansOn(key).filter((p) => !p.allDay).map((p) => ({ ...p, name: p.title, kind: "plan" }));
+  return [...S().blocks.map((b) => ({ ...b, travel: b.travel ?? travelMin, buffer: bufferMin })), ...plans]
+    .filter((b) => {
+      if (b.kind === "plan") return true;
+      if (o && (o.off || []).includes(b.id)) return false; // cancelled on this date only
+      if (!b.days.includes(date.getDay())) return false;
+      if (b.kind !== "class") return true;
+      if (o && o.noClass) return false;
+      return !(semStart && key < semStart) && !(semEnd && key > semEnd);
+    })
+    .map((b) => {
+      const own = o && o.moved && o.moved[b.id]; // this date only
+      if (own) b = { ...b, ...own, changed: true };
+      const from = toMin(b.start);
+      let to = toMin(b.end);
+      if (to <= from) to += 1440; // e.g. a shift that ends at midnight
+      return { ...b, from, to };
+    })
+    .sort((a, b) => a.from - b.from);
+}
+
+/** Trips out of the house. You only go home between two classes if there is time to travel both ways and stay an hour. */
+function tripsFor(date) {
+  const trips = [];
+  for (const b of blocksFor(date).filter((x) => !x.online)) {
+    const t = trips[trips.length - 1];
+    if (t && b.from - t.to < t.after + b.travel + 60) {
+      t.items.push(b);
+      if (b.to > t.to) { t.to = b.to; t.after = b.travel; }
+    } else trips.push({ from: b.from, to: b.to, before: b.travel + (b.buffer || 0), buffer: b.buffer || 0, after: b.travel, items: [b] });
+  }
+  const own = (overrideFor(date) || {}).leave; // the user's own leave time for this date
+  if (own && trips[0] && toMin(own) < trips[0].from) trips[0].before = trips[0].from - toMin(own);
+  return trips;
+}
+
+/** Travel to and from school or work, with a warning when an online class starts before you are home. */
+export function travelFor(date) {
+  const online = blocksFor(date).filter((b) => b.online);
+  return tripsFor(date).flatMap((t) =>
+    [{ from: t.from - t.before, to: t.from, go: true, arrive: Math.max(t.from - t.before, t.from - t.buffer), first: t.items[0].name }, { from: t.to, to: t.to + t.after, go: false }]
+      .filter((x) => x.to > x.from)
+      .map((x) => ({ ...x, clash: (hits(online, x.from, x.to) || {}).name || "" })));
+}
+
+/** Times when a habit cannot be done. "home" habits also lose the whole time you are out,
+ *  including short breaks between classes; "anywhere" habits can use those breaks. */
+export function busyFor(date, place) {
+  const out = blocksFor(date).filter((b) => b.online).map((b) => ({ from: b.from, to: b.to, name: b.name }));
+  for (const t of tripsFor(date)) {
+    if (place === "home") out.push({ from: t.from - t.before, to: t.to + t.after, name: (t.items.find((b) => b.kind === "plan") || t.items[0]).name });
+    else {
+      out.push({ from: t.from - t.before, to: t.from, name: "travel" }, { from: t.to, to: t.to + t.after, name: "travel" });
+      t.items.forEach((b) => out.push({ from: b.from, to: b.to, name: b.name }));
+    }
+  }
+  return out.sort((a, b) => a.from - b.from);
+}
+
+const hits = (list, from, to) => list.find((x) => from < x.to && to > x.from);
+
+const AREA_MINUTES = { mind: 20, body: 30, hygiene: 20, home: 15, nutrition: 5, social: 60, rest: 30, work: 30 };
+export const durationOf = (h) => h.sizes.F.min;
+function guessMinutes(h) {
+  const m = h.title.match(/(\d+)\s*min/i);
+  if (m) return Number(m[1]);
+  if (/laundry|deep clean/i.test(h.title)) return 60;
+  if (/bed\b/i.test(h.title)) return 5;
+  if (/reflect/i.test(h.title)) return 10;
+  return AREA_MINUTES[h.area] || 20;
+}
+export const placeOf = (h) => h.place || (["mind", "nutrition", "social", "work"].includes(h.area) ? "anywhere" : "home");
+/** Auto habits may be moved. Fixed clock times stay put unless you turn auto on. */
+export const isAuto = (h) => h.auto ?? h.time.mode !== "fixed";
+
+const PARTS = { morning: [0, 720], afternoon: [720, 1020], evening: [1020, 2880] };
+
+/** True when a personal plan is itself the meal. */
+export const lunchPlanned = (date) => blocksFor(date).some((b) => b.kind === "plan" && /lunch|brunch|buffet/i.test(b.name));
+
+/** A free lunch slot near noon on days with classes or work, or null. */
+export function lunchFor(date) {
+  const len = S().settings.lunchMin;
+  if (!len || !blocksFor(date).length || lunchPlanned(date)) return null;
+  const busy = busyFor(date, "anywhere");
+  let best = null;
+  for (let t = 660; t + len <= 930; t += 5)
+    if (!hits(busy, t, t + len) && (best === null || Math.abs(t - 720) < Math.abs(best - 720))) best = t;
+  return best === null ? null : { from: best, to: best + len };
+}
+
+// ---------- assignments and study ----------
+
+export const TASK_KINDS = { assignment: "Submission", quiz: "Quiz", exam: "Major exam", project: "Project" };
+/** Usual study hours, and how many days before the date the work starts. */
+export const KIND_HOURS = { assignment: 2, quiz: 1, exam: 6, project: 8 };
+const LEAD_DAYS = { assignment: 7, quiz: 4, exam: 14, project: 21 };
+export const isTest = (t) => t.kind === "quiz" || t.kind === "exam";
+/** Still ahead or still owed. A quiz or exam is over once its day has passed. */
+export const isOpen = (t) => !t.done && !(isTest(t) && t.due < dayKey(currentDay()));
+const byDue = (a, b) => (a.due + a.dueTime).localeCompare(b.due + b.dueTime);
+export const openTasks = () => S().tasks.filter(isOpen).sort(byDue);
+export const tasksOn = (key) => S().tasks.filter((t) => t.due === key).sort(byDue);
+/** When a subject meets on a date, so a quiz can default to class time. */
+export function classTime(subject, date) {
+  const b = blocksFor(date).find((x) => x.kind === "class" && x.name === subject);
+  return b ? b.start : null;
+}
+
+/** When a new day starts: the user's day end, or half an hour before waking if that is earlier. */
+export const dayStart = (date) => Math.max(0, Math.min(toMin(S().settings.dayEnd), usual(date).usualWake - 30, latestWake(date) - 30));
+/** The "current" day: after midnight but before the day ends still counts as yesterday. */
+export function currentDay(now = new Date()) {
+  return nowMin(now) < dayStart(now) ? addDays(now, -1) : now;
+}
+/** Minutes since the current day's midnight, so 12:30 AM counts as late tonight. */
+export const nowOf = () => nowMin() + (dayKey(currentDay()) === dayKey(new Date()) ? 0 : 1440);
+
+export const minutesDone = (t, beforeKey = "9") =>
+  Object.entries(t.log || {}).reduce((n, [k, m]) => n + (k < beforeKey ? m : 0), 0);
+export const minutesLeft = (t) => (t.done ? 0 : Math.max(0, t.minutes - minutesDone(t)));
+
+const dayDiff = (a, b) => Math.round((fromKey(b) - fromKey(a)) / 86400000);
+
+/** Cut study time into sessions of about 50 minutes. */
+function sessionsOf(min) {
+  const out = [];
+  while (min > 0) {
+    const n = min <= 64 ? min : 50;
+    out.push(n);
+    min -= n;
+  }
+  return out;
+}
+
+/** Things that keep their place on a day: lunch, habits with their own time, and the bedtime routine. */
+function reservedFor(date) {
+  const { sleep } = dayBounds(date);
+  const lunch = lunchFor(date);
+  const out = lunch ? [{ ...lunch, name: "lunch" }] : [];
+  for (const h of S().habits) {
+    if (!isDue(h, date)) continue;
+    const pinned = !!ownTime(h, date) || !isAuto(h);
+    const at = habitMinutes(h, date);
+    if (pinned) out.push({ from: at, to: at + lenOn(h, date), name: h.title });
+  }
+  out.push({ from: sleep - 60, to: sleep, name: "bedtime" });
+  return out;
+}
+
+/** Spread schoolwork over the free time from today until each due date, earliest due date first.
+ *  Work is planned to finish the day before it is due. Returns { days: { dayKey: [session] }, short: { taskId: minutes } }. */
+export function studyPlan(until = null) {
+  // Best plan first: exam study spaced out, at most 3 different things a day.
+  // When something would not fit, start everything as early as possible instead.
+  const missing = (p) => Object.values(p.short).reduce((n, m) => n + m, 0);
+  let best = null;
+  for (const [maxTasks, spaced] of [[3, true], [3, false], [Infinity, false]]) {
+    const p = simulate(until, maxTasks, spaced);
+    if (!missing(p)) return p;
+    if (!best || missing(p) < missing(best)) best = p;
+  }
+  return best;
+}
+
+const sessionCount = (min) => (min <= 60 ? 1 : Math.ceil(min / 50));
+
+/** Spread sessions evenly so the last one lands the day before the test. */
+function studyToday(t, rem, days, lead) {
+  const total = sessionCount(t.minutes);
+  const gap = total > 1 ? (lead - 1) / (total - 1) : 0;
+  return days <= 1 + (sessionCount(rem) - 1) * gap;
+}
+
+function simulate(until, maxTasks, spaced) {
+  const today = currentDay();
+  const todayKey = dayKey(today);
+  const { studyMin, studyMax } = S().settings;
+  const open = openTasks();
+  // today's share is based on what was left this morning, so it does not shrink while you log work
+  const left = new Map(open.map((t) => [t.id, Math.max(0, t.minutes - minutesDone(t, todayKey))]));
+  const untilKey = open.reduce((k, t) => (t.due > k ? t.due : k), until ? dayKey(until) : todayKey);
+  const days = {};
+  const n = Math.min(120, Math.max(0, dayDiff(todayKey, untilKey)));
+  for (let i = 0; i <= n; i++) {
+    const date = addDays(fromKey(todayKey), i);
+    const key = dayKey(date);
+    if (isDayOff(date)) { days[key] = []; continue; }
+    const { wake, sleep } = dayBounds(date);
+    const blocks = blocksFor(date);
+    const busy = [...busyFor(date, "anywhere"), ...reservedFor(date)];
+    const ideal = blocks.length ? 1110 : 840; // evening on class days, afternoon on free days
+    const sessions = [];
+    const place = (len, lo, hi) => {
+      let best = null;
+      for (let t = Math.ceil(Math.max(wake + 30, lo) / 5) * 5; t + len <= Math.min(sleep - 60, hi); t += 5) {
+        if (hits(busy, t, t + len) || hits(sessions, t - 10, t + len + 10)) continue; // 10 minute break between sessions
+        if (best === null || Math.abs(t - ideal) < Math.abs(best - ideal)) best = t;
+      }
+      return best;
+    };
+    let used = 0, tasks = 0;
+    const add = (want, info, lo, hi) => {
+      let got = 0;
+      for (const len of sessionsOf(want)) {
+        for (const l of [len, 25]) {
+          if (l > len) continue;
+          const at = place(l, lo, hi);
+          if (at === null) continue;
+          sessions.push({ from: at, to: at + l, len: l, ...info });
+          got += l;
+          break;
+        }
+      }
+      used += got;
+      return got;
+    };
+    for (const t of open) {
+      const rem = left.get(t.id);
+      if (!rem || (t.due < key && key !== todayKey)) continue;
+      const lead = Math.max(LEAD_DAYS[t.kind] || 7, Math.ceil(t.minutes / (studyMax / 2))); // big jobs start earlier
+      if (dayDiff(key, t.due) > lead) continue;
+      if (spaced && isTest(t) && !studyToday(t, rem, dayDiff(key, t.due), lead)) continue;
+      const daysLeft = Math.max(1, dayDiff(key, t.due)); // the due date itself is only a last resort
+      if (tasks >= maxTasks && daysLeft > 1) continue;
+      const share = Math.min(rem, rem <= 60 ? rem : Math.max(50, Math.ceil(rem / daysLeft / 5) * 5), studyMax - used);
+      if (share < 5) continue;
+      const lo = (t.createdAt - date.getTime()) / 60000;
+      const hi = t.due === key ? toMin(t.dueTime || "23:59") : Infinity;
+      const got = add(share, { taskId: t.id, title: t.title, subject: t.subject, kind: t.kind }, lo, hi);
+      if (got) tasks++;
+      left.set(t.id, rem - got);
+    }
+    const review = Math.min(studyMin - used, studyMax - used);
+    const classes = [...new Set(blocks.filter((b) => b.kind === "class").map((b) => b.name))];
+    if (classes.length && review >= 20) add(review, { taskId: null, title: "Review " + classes.join(", "), subject: "", kind: "review" }, 0, Infinity);
+    sessions.sort((a, b) => a.from - b.from);
+    const logged = {}, nth = {};
+    for (const x of sessions) {
+      if (!x.taskId) { x.done = !!S().reviews[key]; continue; }
+      const t = open.find((o) => o.id === x.taskId);
+      logged[t.id] = (logged[t.id] || 0) + x.len;
+      nth[t.id] = (nth[t.id] || 0) + 1;
+      x.done = ((t.log || {})[key] || 0) >= logged[t.id] || ((t.sat || {})[key] || 0) >= nth[t.id];
+    }
+    days[key] = sessions;
+  }
+  const short = {};
+  for (const [id, m] of left) if (m > 0) short[id] = m;
+  return { days, short };
+}
+
+/** What a day's personal plans changed: habits and study that got a new time or another day. */
+export function movedByPlans(date) {
+  const key = dayKey(date);
+  if (key < dayKey(currentDay()) || !plansOn(key).some((p) => !p.allDay)) return [];
+  const read = () => [
+    ...planDay(date).map((x) => ({ id: x.h.id, title: x.h.title, at: x.noFit ? null : x.at })),
+    ...studyFor(date).filter((x) => x.taskId).map((x) => ({ id: x.taskId, title: x.title, subject: x.subject, kind: x.kind, taskId: x.taskId, at: x.from })),
+  ];
+  const after = read(), all = S().plans;
+  S().plans = all.filter((p) => p.date !== key);
+  const before = read();
+  S().plans = all;
+  const out = [], seen = new Set();
+  for (const b of before) {
+    if (seen.has(b.id)) continue;
+    seen.add(b.id);
+    const a = after.find((x) => x.id === b.id);
+    if (!a || a.at !== b.at) out.push({ ...b, from: b.at, to: a ? a.at : null });
+  }
+  return out;
+}
+
+export function studyFor(date) {
+  if (dayKey(date) < dayKey(currentDay())) return [];
+  return studyPlan(date).days[dayKey(date)] || [];
+}
+
+/** Plan one day: every due habit gets the free time closest to its usual time.
+ *  Returns [{ h, at, from, moved, why, clash, noFit }] sorted by time. */
+export function planDay(date) {
+  const due = S().habits.filter((h) => isDue(h, date));
+  const { wake, sleep } = dayBounds(date);
+  const items = due.map((h) => {
+    const pinned = !!ownTime(h, date);
+    return { h, from: habitMinutes(h, date), auto: !pinned && isAuto(h) };
+  });
+  const study = studyFor(date);
+  const plan = blocksFor(date).length > 0 || due.some((h) => h.best) || study.length > 0;
+  const lunch = lunchFor(date);
+  const taken = [...study.map((x) => ({ from: x.from, to: x.to, name: "study time" })), ...(lunch ? [{ ...lunch, name: "lunch" }] : [])];
+  const rank = (x) => (!x.auto ? 0 : x.h.time.mode === "sleep" ? 1 : 2);
+  for (const x of [...items].sort((a, b) => rank(a) - rank(b) || a.from - b.from)) {
+    x.at = x.from;
+    if (!plan) continue;
+    const { h } = x;
+    const len = lenOn(h, date);
+    const ride = x.auto && placeOf(h) === "commute" && travelFor(date).find((t) => t.to - t.from >= len + 10 && !hits(taken, t.from + 10, t.from + 10 + len));
+    if (ride) { // done on the way
+      Object.assign(x, { at: ride.from + 10, ride: true });
+      taken.push({ from: x.at, to: x.at + len });
+      continue;
+    }
+    const busy = busyFor(date, placeOf(h));
+    if (!x.auto) {
+      const c = hits(busy, x.at, x.at + len);
+      if (c) x.clash = c.name;
+    } else {
+      const slot = bestSlot(h, x.from, len, busy, taken, wake, sleep);
+      if (slot === null) x.noFit = true;
+      else {
+        x.at = slot;
+        x.moved = slot !== x.from;
+        if (x.moved) x.why = (hits(busy, x.from, x.from + len) || hits(taken, x.from, x.from + len) || {}).name || "";
+      }
+    }
+    if (!x.noFit) taken.push({ from: x.at, to: x.at + len });
+  }
+  return items.sort((a, b) => a.at - b.at);
+}
+
+function bestSlot(h, ideal, len, busy, taken, wake, sleep) {
+  const bedtime = h.time.mode === "sleep";
+  const last = (bedtime ? sleep : sleep - 45) - len; // keep the last 45 min for the bedtime routine
+  const part = PARTS[h.best];
+  let best = null, bestCost = Infinity;
+  const tryAt = (t) => {
+    if (t < wake || t > last || hits(busy, t, t + len) || hits(taken, t, t + len)) return;
+    let cost = t < ideal ? (ideal - t) * 2 : t - ideal; // a bit later beats much earlier
+    if (part && (t < part[0] || t >= part[1])) cost += 2000;
+    if (h.area === "body" && sleep - (t + len) < 90) cost += 180; // avoid exercise right before bed
+    if (cost < bestCost) { bestCost = cost; best = t; }
+  };
+  tryAt(ideal);
+  for (let t = Math.ceil((wake + 5) / 5) * 5; t <= last; t += 5) tryAt(t);
+  return best;
+}
+
+/** Read pasted lines such as "CPE361 Mon Thu 7:30 AM - 10:30 AM online". */
+export function parseBlocks(text) {
+  const D = "(?:sun|mon|tue|wed|thu|fri|sat)[a-z]*";
+  const T = "(\\d{1,2})(?::(\\d{2}))?\\s*([ap]m)?";
+  const re = new RegExp(`^(.+?)\\s+(${D}(?:[\\s,/]+${D})*)\\s+${T}\\s*(?:-|\u2013|to)\\s*${T}\\s*(online)?$`, "i");
+  const blocks = [], bad = [];
+  const mins = (h, m, ap) => {
+    h = Number(h); m = Number(m || 0);
+    if (m > 59 || h > 23 || (ap && (h < 1 || h > 12))) return NaN;
+    if (ap) h = (h % 12) + (/p/i.test(ap) ? 12 : 0);
+    return h * 60 + m;
+  };
+  for (const line of text.split("\n").map((l) => l.trim()).filter(Boolean)) {
+    const m = line.match(re);
+    const a = m ? mins(m[3], m[4], m[5]) : NaN, b = m ? mins(m[6], m[7], m[8]) : NaN;
+    if (!(b > a)) { bad.push(line); continue; }
+    const days = [...new Set(m[2].toLowerCase().split(/[\s,/]+/).map((d) => DAY_NAMES.findIndex((n) => d.startsWith(n.toLowerCase()))))];
+    blocks.push({ id: uid(), name: m[1], kind: "class", days, start: toHHMM(a), end: toHHMM(b), online: !!m[9] });
+  }
+  return { blocks, bad };
+}
+
+/** A time the user set for this date or this weekday. It never moves. */
+const ownTime = (h, date) => ((overrideFor(date) || {}).times || {})[h.id] || (h.dayTimes || {})[date.getDay()];
+
+/** The next free time today for a habit that was missed earlier, or null. */
+export function nextFree(h, date, now) {
+  const { sleep } = dayBounds(date), len = lenOn(h, date);
+  const busy = [...busyFor(date, placeOf(h)), ...studyFor(date).filter((x) => !x.done), ...planDay(date).filter((x) => x.h.id !== h.id && !isDone(x.h, date) && !x.noFit).map((x) => ({ from: x.at, to: x.at + lenOn(x.h, date) }))];
+  for (let t = Math.ceil((now + 5) / 5) * 5; t + len <= sleep; t += 5) if (!hits(busy, t, t + len)) return t;
+  return null;
+}
+
+/** The habit's usual time on a date, before any moving around classes. */
 export function habitMinutes(h, date) {
   const { wake, sleep } = dayBounds(date);
+  const own = ownTime(h, date);
+  if (own) {
+    const m = toMin(own);
+    return m < dayStart(date) ? m + 1440 : m;
+  }
   if (h.time.mode === "fixed") {
     let m = toMin(h.time.at);
-    if (m < wake - 120) m += 1440; // e.g. 00:30 belongs to tonight, not this morning
+    if (m < dayStart(date)) m += 1440; // e.g. 00:30 belongs to tonight, not this morning
     return m;
   }
   if (h.time.mode === "sleep") return sleep - (h.time.minutes || 0);
@@ -192,6 +710,7 @@ export function appliesOn(h, date) {
   if (!h.active) return false;
   const p = profileFor(date);
   if (h.profiles.length && !h.profiles.includes(p.id)) return false;
+  if (isDayOff(date)) return false;
   const o = overrideFor(date);
   if (o && (o.skip || []).includes(h.id)) return false;
   return true;
@@ -222,21 +741,23 @@ export function timeLabel(t) {
 }
 
 export function dueList(date) {
-  return S()
-    .habits.filter((h) => isDue(h, date))
-    .map((h) => ({ h, at: habitMinutes(h, date) }))
-    .sort((a, b) => a.at - b.at);
+  return planDay(date);
+}
+
+/** The planned time of one habit on a date. */
+export function plannedMinutes(h, date) {
+  const x = planDay(date).find((i) => i.h.id === h.id);
+  return x ? x.at : habitMinutes(h, date);
 }
 
 /** status of a habit on a date: done | upcoming | now | late | missed */
 export function statusOf(h, date, at) {
   if (isDone(h, date)) return "done";
-  const todayKey = dayKey(new Date());
+  const todayKey = dayKey(currentDay());
   const key = dayKey(date);
   if (key < todayKey) return "missed";
   if (key > todayKey) return "upcoming";
-  const n = nowMin();
-  const now = n < dayBounds(date).wake - 120 ? n + 1440 : n; // after midnight still counts as "today"
+  const now = nowOf();
   if (now < at - h.graceMin) return "upcoming";
   if (now <= at + Math.max(h.followUpMin, 0) + h.graceMin) return "now";
   return "late";
@@ -247,29 +768,29 @@ export function paceText(h, date) {
   return `${Math.min(doneInWeek(h, date), h.cadence.times)}/${h.cadence.times} this week`;
 }
 
-export function streak(h) {
-  let count = 0;
-  if (h.cadence.type === "weekly") {
-    let cursor = new Date();
-    if (doneInWeek(h, cursor) >= h.cadence.times) count++;
-    cursor = addDays(weekStart(cursor), -1);
-    for (let i = 0; i < 104 && doneInWeek(h, cursor) >= h.cadence.times; i++) {
-      count++;
-      cursor = addDays(weekStart(cursor), -1);
-    }
-    return count;
+/** What was due and what got done on a past or current day. Weekly habits count only when done. */
+export function dayRecord(date, doneSet = null) {
+  const key = dayKey(date);
+  const did = (h) => (doneSet ? doneSet.has(h.id) : isDone(h, date));
+  const due = S().habits.filter((h) => !(h.createdAt && dayKey(new Date(h.createdAt)) > key) && (h.cadence.type === "weekly" ? did(h) : wasDue(h, date)));
+  const areas = due.filter(did).map((h) => h.area);
+  const study = S().tasks.filter((t) => (t.log || {})[key]).length + (S().reviews[key] ? 1 : 0);
+  return { due: due.length, done: areas.length, areas: [...areas, ...Array(study).fill("study")] };
+}
+
+/** Days when at least 70% of what was due got done. This only ever goes up. */
+export function goodDays() {
+  if (window.previewGood != null) { const r = dayRecord(currentDay()); return window.previewGood + (r.due && r.done / r.due >= 0.7 ? 1 : 0); }
+  if (!S().logs.length) return 0;
+  const byDay = new Map();
+  for (const l of S().logs) (byDay.get(l.date) || byDay.set(l.date, new Set()).get(l.date)).add(l.habitId);
+  let n = 0;
+  for (const [key, set] of byDay) {
+    const r = dayRecord(fromKey(key), set);
+    if (r.due && r.done / r.due >= 0.7) n++;
   }
-  let cursor = new Date();
-  if (!isDone(h, cursor)) cursor = addDays(cursor, -1);
-  for (let i = 0; i < 400; i++) {
-    if (isDue(h, cursor)) {
-      if (!isDone(h, cursor)) break;
-      count++;
-    }
-    cursor = addDays(cursor, -1);
-    if (cursor.getTime() < h.createdAt - 86400000) break;
-  }
-  return count;
+  S().settings.goodDays = Math.max(n, S().settings.goodDays || 0);
+  return S().settings.goodDays;
 }
 
 export function areaScore(area, date) {
@@ -295,12 +816,26 @@ export function areaScore(area, date) {
 /** Alarms for a date, in the shape the future "Sync Alarms" shortcut will read. */
 export function alarmsFor(date) {
   const out = [];
-  for (const { h, at } of dueList(date)) {
+  const { wake, sleep, wakeMoved } = dayBounds(date);
+  if (wakeMoved) out.push({ habitId: null, label: "WAKE UP", time: toHHMM(wake), kind: "main", sort: wake });
+  for (const { h, at, noFit } of dueList(date)) {
+    if (noFit) continue; // never ring in the middle of a class
     const label = alarmLabel(h);
     out.push({ habitId: h.id, label, time: toHHMM(at), kind: "main", sort: at });
-    if (h.followUpMin > 0)
-      out.push({ habitId: h.id, label: `${label}: proof missing`, time: toHHMM(at + h.followUpMin), kind: "followup", sort: at + h.followUpMin });
+    if (h.followUpMin > 0) {
+      let f = at + h.followUpMin;
+      const inSleep = f >= sleep;
+      for (const b of busyFor(date, placeOf(h))) if (f >= b.from && f < b.to) f = b.to; // wait until class is over
+      if (inSleep || f < sleep)
+        out.push({ habitId: h.id, label: `${label}: proof missing`, time: toHHMM(f), kind: "followup", sort: f });
+    }
   }
+  for (const t of travelFor(date))
+    if (t.go) out.push({ habitId: null, label: "LEAVE HOME", time: toHHMM(t.from), kind: "main", sort: t.from });
+  for (const b of blocksFor(date))
+    if (b.kind === "plan" && b.online) out.push({ habitId: null, label: b.name.toUpperCase(), time: toHHMM(b.from), kind: "main", sort: b.from });
+  for (const x of studyFor(date))
+    if (!x.done) out.push({ habitId: null, label: `STUDY: ${x.title}`, time: toHHMM(x.from), kind: "main", sort: x.from });
   return out.sort((a, b) => a.sort - b.sort).map(({ sort, ...a }) => a);
 }
 
