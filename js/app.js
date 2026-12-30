@@ -2,6 +2,7 @@ import * as M from "./model.js";
 import { AUTHOR, lineFor } from "./quotes.js";
 import * as P from "./proof.js";
 import { icon } from "./icons.js";
+import * as Push from "./push.js";
 import { jeep, rider, partArt, PARTS, PAINTS, FOLK_NAMES } from "./jeep.js";
 
 const $ = (s, r = document) => r.querySelector(s);
@@ -30,6 +31,7 @@ const planKey = () => ui.planDate || M.dayKey(currentDay());
 async function commit() {
   M.snapshotToday();
   await M.save();
+  Push.sync();
   render();
 }
 
@@ -520,10 +522,29 @@ function viewMore() {
     <div class="pair"><label>Starts<input type="date" name="semStart" value="${set.semStart}"></label><label>Ends<input type="date" name="semEnd" value="${set.semEnd}"></label></div>
     <button class="btn">Save settings</button>
   </form>
+  ${remindersSection()}
   <section><h2>Backup</h2><p class="muted">Everything is saved on this device. Export a copy before clearing Safari data or changing phones.</p>
     <div class="pair"><button class="btn small" data-action="export">Export backup</button><label class="btn small ghost file">Import<input type="file" accept="application/json" data-action="import" hidden></label></div></section>
   <section><h2>Proof photos</h2><p class="muted">${photos} stored on this device.</p>
     <div class="pair"><button class="btn small ghost" data-action="clean-photos">Delete photos older than 30 days</button><button class="btn small ghost danger" data-action="reset">Start over</button></div></section>`;
+}
+
+function remindersSection() {
+  const p = Push.prefs, can = window.previewMode ? "preview" : Push.support();
+  const say = {
+    preview: "Reminders work in the real app only.",
+    install: "On iPhone, add Steady to your Home Screen first: tap Share, then Add to Home Screen. Open it from the new icon and come back here.",
+    blocked: "Notifications are blocked. Allow them for Steady in your phone or browser settings, then come back here.",
+    no: "This browser can't show notifications. On iPhone you need iOS 16.4 or later.",
+  }[can];
+  return `<section id="reminders"><h2>Reminders</h2>
+    ${say ? `<p class="muted">${say}</p>` : !p.on ? `<p class="muted">Get a notification even when Steady is closed. The times and names of your next 7 days of reminders are sent to Steady's server. Check-ins, reviews and photos stay on this device.</p><button class="btn small" data-action="push-on">Turn on reminders</button>`
+    : `<p class="muted">${p.state === "waiting" ? "The last change hasn't reached the server yet. It will try again when you open Steady online." : "On for this device. Open Steady at least once a week to keep them coming."}</p>
+      <form data-form="push"><div class="checks">${Object.entries(Push.KINDS).map(([k, l]) => `<label><input type="checkbox" name="kinds" value="${k}" ${p.kinds.includes(k) ? "checked" : ""}> ${l}</label>`).join("")}</div>
+      <label>Heads-up before leaving (min)<input type="number" name="lead" min="0" max="120" step="5" value="${p.lead}"></label>
+      <button class="btn">Save reminders</button></form>
+      <div class="pair"><button class="btn small ghost" data-action="push-test">Send a test</button><button class="btn small ghost danger" data-action="push-off">Turn off</button></div>`}
+  </section>`;
 }
 
 const VIEWS = { today: viewToday, plan: viewPlan, study: viewStudy, habits: viewHabits, jeep: viewJeep, more: viewMore };
@@ -922,6 +943,13 @@ document.addEventListener("click", async (e) => {
       await commit();
       break;
     }
+    case "push-on": case "push-off": case "push-test": {
+      const [job, done] = { "push-on": [Push.turnOn, "Reminders are on"], "push-off": [Push.turnOff, "Reminders are off"], "push-test": [Push.test, "Test sent"] }[el.dataset.action];
+      el.disabled = true;
+      try { await job(); toast(done); } catch (e) { toast(navigator.onLine ? `${e.message}. Try again.` : "You're offline. Try again when you're connected."); }
+      if (ui.view === "more") render();
+      break;
+    }
     case "open-stop": openStop(id); break;
     case "finish": await finish(id); break;
     case "size": {
@@ -1233,6 +1261,11 @@ document.addEventListener("submit", async (e) => {
       });
       break;
     }
+    case "push": {
+      await Push.setPrefs({ kinds: fd.getAll("kinds"), lead: Math.max(0, Math.min(120, Number(fd.get("lead")) || 0)) });
+      toast("Reminders saved");
+      break;
+    }
     case "jeep": {
       D().settings.jeep = { name: (fd.get("name").trim() || "STEADY").toUpperCase(), paint: fd.get("paint") };
       await commit();
@@ -1356,15 +1389,17 @@ function followClock() {
   if (!typing && !picked) render();
 }
 setInterval(followClock, 60000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) Push.sync(); });
 document.addEventListener("visibilitychange", followClock); // catch up right away when the app is opened again
 
 // ======================= START =======================
 
 $("#tabs").innerHTML = TABS.map(([v, l]) => `<button data-action="goto" data-view="${v}">${icon({ study: "tasks", plan: "schedule" }[v] || v)}${l}</button>`).join("");
 await M.load();
+await Push.init();
 if (window.previewMode) (await import("./sample.js")).seed(M, render, ui);
 render();
 M.save(); // keep today's list of what was due, even if nothing gets finished
 
-if ("serviceWorker" in navigator && location.protocol === "https:" && !window.previewMode) navigator.serviceWorker.register("./sw.js").catch(() => {});
+if ("serviceWorker" in navigator && window.isSecureContext && !window.previewMode) navigator.serviceWorker.register("./sw.js").catch(() => {});
 

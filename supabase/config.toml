@@ -1,0 +1,5 @@
+project_id = "glyihglrfpnpkdgpaeau"
+
+# the function checks its own keys
+[functions.push]
+verify_jwt = false
