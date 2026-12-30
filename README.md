@@ -33,9 +33,13 @@ js/app.js       screens, forms, actions
 js/model.js     data, scheduling and all rules (no screen code)
 js/jeep.js      the jeepney, passengers and parts
 js/push.js      reminders (what to send, turning on and off)
+js/reps.js      counting reps from body points, and the workout rules
+js/camera.js    live camera, trackers, live photos
+js/workout.js   the workout screen
+track/          Google MediaPipe trackers (run on the phone)
 js/proof.js     photo checks
 js/db.js        storage on the device (IndexedDB)
 sw.js           offline cache
 ```
 
-Fonts: Passion One and Figtree (SIL Open Font License). Icons: Lucide (ISC).
+Fonts: Passion One and Figtree (SIL Open Font License). Icons: Lucide (ISC). Tracking: Google MediaPipe (Apache 2.0).

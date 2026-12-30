@@ -4,10 +4,6 @@
 import { db } from "./db.js";
 import { state, uid } from "./model.js";
 
-export function newChallenge() {
-  return String(Math.floor(1000 + Math.random() * 9000)); // 4 digits, easy to write big
-}
-
 async function toBitmap(file) {
   if ("createImageBitmap" in window) {
     try {

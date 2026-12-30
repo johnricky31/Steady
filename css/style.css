@@ -323,6 +323,38 @@ nav .ico { width: 40px; height: 26px; padding: 2px 0; border-radius: 6px; }
 nav .on { color: var(--ink); font-weight: 650; }
 nav .on .ico { background: var(--sign); color: #14203c; }
 
+/* ---------- live camera and workouts ---------- */
+.move { display: flex; align-items: center; gap: 16px; padding: 12px 0; border-top: 1px solid var(--line); }
+.move > b { flex: 0 0 96px; font: 700 24px/1 var(--display); }
+.move .title, .move .sub { display: block; }
+#work-error:empty { display: none; }
+.moverow { display: grid; grid-template-columns: 1fr 1fr; gap: 0 12px; padding: 4px 0 8px; border-bottom: 1px solid var(--line); }
+.moverow label:first-child { grid-column: 1 / -1; }
+.moverow .link { justify-self: start; }
+button.drop { width: 100%; background: none; }
+#cam { width: 100vw; height: 100dvh; max-width: none; max-height: none; margin: 0; border-radius: 0; background: #14203c; color: #fff; overflow: hidden; }
+#cam video, #cam canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+#cam.mirror video, #cam.mirror canvas { transform: scaleX(-1); }
+.cam-ui { position: absolute; inset: 0; display: flex; flex-direction: column; justify-content: space-between; }
+.cam-ui header { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: calc(10px + env(safe-area-inset-top)) 16px 10px; background: #14203c; }
+.cam-ui header b { font: 700 26px/1 var(--display); }
+.cam-ui button { min-height: 46px; padding: 0 16px; border: 0; border-radius: 8px; background: #fff; color: #14203c; font-weight: 650; }
+.cam-low { padding: 14px 16px calc(16px + env(safe-area-inset-bottom)); background: #14203c; text-align: center; }
+.cam-say { margin: 0; min-height: 1.1em; font: 700 30px/1.1 var(--display); }
+.cam-tip { margin: 6px 0 0; }
+.cam-row { display: flex; justify-content: center; align-items: center; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
+.cam-row button:not(.cam-shot):not(#w-skip) { background: none; color: #fff; box-shadow: inset 0 0 0 2px #7f8db0; }
+#w-skip { background: var(--sign); }
+.cam-count { align-self: center; font: 700 min(58vw, 38vh)/0.8 var(--display); color: #ffd028; -webkit-text-stroke: 10px #14203c; paint-order: stroke fill; }
+.cam-count.pop { animation: pop 0.25s ease-out; }
+@keyframes pop { from { transform: scale(1.18); } }
+.cam-shot { width: 72px; height: 72px; padding: 0 !important; border-radius: 50% !important; background: var(--red) !important; box-shadow: inset 0 0 0 5px #14203c, 0 0 0 4px #fff; }
+.cam-ring { display: grid; place-items: center; width: 92px; height: 92px; margin: 12px auto 0; border-radius: 50%; background: conic-gradient(#5fe08e calc(var(--p, 0) * 360deg), #4a587d 0); }
+.cam-ring i { display: grid; place-items: center; width: 74px; height: 74px; border-radius: 50%; background: #ffd028; color: #14203c; font: 700 50px/1 var(--display); }
+.cam-ask { position: absolute; inset: 0; display: flex; flex-direction: column; justify-content: center; gap: 12px; padding: 24px max(24px, calc(50% - 200px)); background: rgba(20, 32, 60, 0.96); }
+.cam-ask h2 { font-size: 40px; } .cam-ask button:first-of-type { background: var(--sign); }
+@media (orientation: landscape) and (max-height: 560px) { .cam-say { font-size: 24px; } .cam-tip { display: none; } .cam-row { margin-top: 8px; } .cam-low { padding-block: 8px; } .cam-count { font-size: 40vh; } }
+
 @media (min-width: 860px) {
   body { display: flex; flex-direction: column; padding-bottom: 0; }
   nav { position: sticky; inset: 0 0 auto; order: -1; border: 0; border-bottom: 1px solid var(--line); gap: 8px; }
@@ -347,7 +379,7 @@ nav .on .ico { background: var(--sign); color: #14203c; }
   .cell { min-height: 92px; align-items: stretch; padding: 6px; } .cell .num { align-self: flex-start; text-align: center; } .marks { flex-direction: column; flex-wrap: nowrap; }
   .mark { display: flex; width: auto; padding: 0 5px; gap: 4px; font-size: 13px; } .mark em { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; } .cell .planned { left: 8px; }
   .settings { max-width: 720px; }
-  dialog { margin: auto; border-radius: 16px; }
+  #modal { margin: auto; border-radius: 16px; }
   #toast { top: 76px; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
