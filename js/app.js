@@ -1,279 +1,541 @@
 import * as M from "./model.js";
-import { ANCHOR, AUTHOR, WORK, lineFor } from "./quotes.js";
+import { AUTHOR, lineFor } from "./quotes.js";
 import * as P from "./proof.js";
+import { icon } from "./icons.js";
+import { jeep, rider, partArt, PARTS, PAINTS, FOLK_NAMES } from "./jeep.js";
 
 const $ = (s, r = document) => r.querySelector(s);
 const esc = (s) =>
   String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const D = () => M.state.data;
-const MOODS = ["😞", "🙁", "😐", "🙂", "😄"];
+const MOODS = ["Awful", "Low", "Okay", "Good", "Great"];
+const TABS = [["today", "Today"], ["plan", "Plan"], ["study", "Calendar"], ["habits", "Habits"], ["jeep", "My jeep"]];
 
 const ui = {
   view: "today",
-  weekOffset: 0,
-  planDate: M.dayKey(new Date()),
+  planDate: null, // day shown in Plan, today when empty
+  calDate: null, // selected day in the calendar, today when empty
+  calMonth: null, // first day of the month on screen
+  calSubject: "", // only show this subject, "@school" or "@me"
+  board: null, // the thing on the signboard, when the user picked one
+  size: {}, // size picked for a study session
+  aboard: null, // what was already on the jeep, so only new passengers hop on
+  open: new Set(), // which folded sections are open
   proof: null, // { habitId, code, analysed, file }
 };
 
-/** The "current" day: after midnight but before waking still counts as yesterday. */
-function currentDay() {
-  const d = new Date();
-  const { wake } = M.dayBounds(d);
-  return M.nowMin(d) < wake - 120 ? M.addDays(d, -1) : d;
-}
+const currentDay = M.currentDay;
+const planKey = () => ui.planDate || M.dayKey(currentDay());
 
 async function commit() {
+  M.snapshotToday();
   await M.save();
   render();
 }
 
-function toast(msg) {
+/** Short message at the bottom. Pass undo to offer taking the last action back. */
+function toast(msg, undo = null, art = "") {
   const t = $("#toast");
-  t.textContent = msg;
+  t.innerHTML = `${art}<span>${esc(msg)}</span>${undo ? `<button data-action="undo-toast">Undo</button>` : ""}`;
+  toast.undo = undo;
   t.classList.add("show");
   clearTimeout(toast.t);
-  toast.t = setTimeout(() => t.classList.remove("show"), 2200);
+  toast.t = setTimeout(() => { t.classList.remove("show"); toast.undo = null; }, undo ? 6000 : 2600);
 }
 
-// ======================= VIEWS =======================
+/** Do something that removes data, and keep a copy so it can be taken back. */
+async function withUndo(msg, fn) {
+  const before = JSON.stringify(D());
+  fn();
+  closeModal();
+  await commit();
+  toast(msg, () => { M.state.data = JSON.parse(before); });
+}
+
+/** Change one date without touching the normal week. */
+function setDay(date, patch) {
+  const k = M.dayKey(date);
+  D().overrides[k] = { ...D().overrides[k], ...patch };
+}
+
+/** End of a plan in minutes; a plan that ends after midnight runs into the next day. */
+const planEnd = (p) => M.toMin(p.end) + (M.toMin(p.end) <= M.toMin(p.start) ? 1440 : 0);
+
+const dur = (m) => (m >= 60 ? `${Math.floor(m / 60)}h${m % 60 ? ` ${m % 60}m` : ""}` : `${m}m`);
+const shortDate = (k) => M.fromKey(k).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
+
+/** Say what the session is for, so study time is never mistaken for the exam itself. */
+const fullName = (x) => (x.subject && M.isTest(x) ? `${x.subject} ${x.title}` : x.title);
+const sessionName = (x) => (!x.taskId ? x.title : M.isTest(x) ? `Study for ${fullName(x)}` : `Work on ${x.title}`);
+
+const kindTile = (t) => `<span class="tile" style="${tint(t.subject)};background:var(--tint)">${icon(t.kind)}</span>`;
+const kindLine = (t) => (t.subject ? `${esc(t.subject)} ${M.TASK_KINDS[t.kind].toLowerCase()}` : M.TASK_KINDS[t.kind]);
+const planTile = `<span class="tile mine">${icon("plan")}</span>`;
+const planTime = (p) => (p.allDay ? "All day" : `${M.fmtTime(M.toMin(p.start))} to ${M.fmtTime(M.toMin(p.end))}${p.online ? ", at home" : ""}`);
+const daysUntil = (key) => Math.round((M.fromKey(key) - M.fromKey(M.dayKey(currentDay()))) / 86400000);
+const untilText = (n) => (n === 0 ? "Today" : n === 1 ? "Tomorrow" : n < 0 ? `${-n} ${n === -1 ? "day" : "days"} late` : `In ${n} days`);
+
+/** Each subject keeps its own soft color, in the order the subjects were added. */
+function tint(name) {
+  const names = [...new Set(D().blocks.filter((b) => b.kind === "class").map((b) => b.name))];
+  const i = names.indexOf(name);
+  return i < 0 ? "--tint:var(--line)" : `--tint:var(--c${i % 8})`;
+}
+/** Let long codes such as CPEPE361 wrap between the letters and the number. */
+const codeName = (n) => esc(n).replace(/([A-Za-z]{2,})(\d{2,})/g, "$1<wbr>$2");
+
+// ======================= THE ROAD =======================
+// Everything finished is a passenger. The next one waits at the stop.
+
+const phaseOf = (now) => { const m = now % 1440; return m < 315 || m >= 1110 ? "night" : m < 480 ? "dawn" : m < 1005 ? "noon" : "dusk"; };
+const wave = (f, H) => `M0 ${H}` + [...Array(61)].map((_, i) => `L${((i * 1000) / 60).toFixed(0)} ${(H - f(i / 60)).toFixed(1)}`).join("") + `L1000 ${H}Z`;
+const LAND = `<svg class="land" viewBox="0 0 1000 150" preserveAspectRatio="none">
+  <path class="far" d="${wave((x) => 92 + Math.max(0, 44 * Math.sin(x * 17 + 1) * Math.sin(x * 3.1 + 0.2)) + Math.max(0, 14 * Math.sin(x * 41)), 150)}"/>
+  <path class="sea" d="M0 60H1000V150H0Z"/><path class="sand" d="${wave((x) => 44 + 5 * Math.sin(x * 9 + 2), 150)}"/><path class="near" d="${wave((x) => 32 + 6 * Math.sin(x * 7), 150)}"/></svg>`;
+
+/** How many parts are on the jeep now. A new part waits until the user puts it on. */
+const partsOn = () => Math.min(D().settings.welcomed || 0, PARTS.length);
+const partsEarned = () => PARTS.filter((p) => p.days <= M.goodDays()).length;
+
+function road(now, on, seats, next) {
+  const { name, paint } = D().settings.jeep;
+  const phase = phaseOf(now), t = Math.min(1, Math.max(0, (now - 315) / 795));
+  const go = on.some((p) => p.fresh);
+  return `<div class="scene ${go ? "go" : ""}" aria-hidden="true">
+    <i class="sun" style="left:${(12 + t * 76).toFixed(0)}%;top:${(58 - Math.sin(Math.PI * t) * 44).toFixed(0)}%"></i>
+    ${phase === "night" ? [[6, 38], [17, 46], [31, 33], [42, 41], [71, 36], [82, 45], [93, 32]].map(([x, y]) => `<i class="star" style="left:${x}%;top:${y}%"></i>`).join("") : `<i class="cloud" style="left:44%;top:26%"></i><i class="cloud b" style="left:76%;top:40%"></i>`}
+    ${LAND}<i class="asphalt"></i>
+    <div class="ride">${jeep({ on, seats, parts: partsOn(), name, paint })}${next ? `<span class="wait">${rider(next, on.length)}<i></i></span>` : ""}</div></div>`;
+}
+
+// ======================= TODAY =======================
+
+const studyMin = (x) => ({ F: x.len, S: Math.min(25, x.len), M: 5 });
+const STUDY_WHAT = { F: "", S: "One focused round.", M: "Open it and do one item." };
+
+/** Habits and study sessions of a day as one list of stops. */
+function stopsOf(day) {
+  const o = M.overrideFor(day) || {};
+  return [
+    ...M.dueList(day).map((x) => {
+      const size = M.sizeFor(x.h, day), done = M.isDone(x.h, day);
+      return { ...x, key: x.h.id, title: x.h.title, area: x.h.area, size, mins: Object.fromEntries(Object.entries(x.h.sizes).map(([k, v]) => [k, v.min])), what: x.h.sizes[size].what, done, to: x.at + x.h.sizes[size].min, back: !done && M.comeback(x.h, day) };
+    }),
+    ...M.studyFor(day).map((x, i) => {
+      const key = `study-${i}`, size = ui.size[key] || (o.hard ? "M" : "F"), mins = studyMin(x);
+      return { study: x, key, title: sessionName(x), area: "study", size, mins, what: STUDY_WHAT[size], done: x.done, at: x.from, to: x.from + x.len, sub: x.taskId && x.subject && !M.isTest(x) ? x.subject : "" };
+    }),
+  ].sort((a, b) => a.at - b.at);
+}
+const isLate = (s, day, now) => !s.done && !s.noFit && (s.h ? M.statusOf(s.h, day, s.at) === "late" : now > s.to + 30);
+const fixedOf = (day) => [
+  ...M.blocksFor(day).map((b) => ({ at: b.from, to: b.to, title: b.name, kind: b.kind, online: b.online })),
+  ...M.travelFor(day).map((t) => ({ at: t.from, to: t.to, title: t.go ? "On the way" : "Going home", travel: true, go: t.go, arrive: t.arrive || t.to })),
+].sort((a, b) => a.at - b.at);
+
+function goalText(day) {
+  const r = M.dayRecord(day), need = Math.ceil(r.due * 0.7) - r.done;
+  return !r.due ? "" : need > 0 ? `${need} more ${need === 1 ? "habit" : "habits"} for a good day` : "Good day reached";
+}
 
 function viewToday() {
-  const day = currentDay();
-  const key = M.dayKey(day);
-  const items = M.dueList(day);
-  const done = items.filter(({ h }) => M.isDone(h, day)).length;
-  const pct = items.length ? done / items.length : 0;
-  const entry = M.entryFor(day);
-  const line = lineFor(day);
-  const { profile } = M.dayBounds(day);
-  const msg = pct === 1 ? "Everything done. Rest well." : pct >= 0.66 ? "Strong day. Finish it." : pct >= 0.33 ? "Halfway there. Keep moving." : pct > 0 ? "Started. One more." : "Begin with the smallest one.";
+  const day = currentDay(), now = M.nowOf(), key = M.dayKey(day);
+  const stops = stopsOf(day), fixed = fixedOf(day), o = M.overrideFor(day) || {};
+  const todo = stops.filter((s) => !s.done && !s.noFit), late = todo.filter((s) => isLate(s, day, now));
+  const busy = fixed.find((f) => f.at <= now && now < f.to);
+  const ahead = todo.filter((s) => !late.includes(s));
+  const cur = ahead.find((s) => s.at <= now && now < s.to) || (busy ? null : ahead[0]) || (busy ? null : late[0]);
+  const picked = todo.find((s) => s.key === ui.board);
+  const main = picked || cur;
+  const was = ui.aboard, on = stops.filter((s) => s.done).map((s) => ({ area: s.area, key: s.key, fresh: !!was && was.day === key && !was.set.has(s.key) }));
+  ui.aboard = { day: key, set: new Set(on.map((p) => p.key)) };
+  const leave = M.travelFor(day).find((t) => t.go && t.from > now && t.from - now <= 180);
+  const nextArea = (main || ahead[0] || late[0] || {}).area;
+  const off = M.isDayOff(day) && M.plansOn(key).find((p) => p.allDay);
 
   return `
-  <header class="top">
-    <div>
-      <div class="eyebrow">${day.toLocaleDateString(undefined, { weekday: "long" })}</div>
-      <h1>${day.toLocaleDateString(undefined, { month: "long", day: "numeric" })}</h1>
+  <section class="top-scene ${phaseOf(now)}">
+    ${road(now, on, stops.length, nextArea)}
+    <header>
+      <div><h1>${day.toLocaleDateString("en-US", { weekday: "long" })}</h1><p>${day.toLocaleDateString("en-US", { month: "long", day: "numeric" })}, ${M.fmtTime(now)}</p></div>
+      ${leave ? `<p class="leave"><b>${dur(leave.from - now)}</b> until you leave</p>` : `<button class="chip" data-action="open-mode">${esc(M.profileFor(day).name)}</button>`}
+    </header>
+  </section>
+  <p class="goal"><b>${on.length} of ${stops.length} on board</b><span>${goalText(day)}</span></p>
+  ${newPart()}
+  <div class="cols today">
+    <div class="side">
+      <section class="board">${off ? `<p class="when">All day</p><h2>${esc(off.title)}</h2><p>Habits and study are paused. Today never counts as a miss.</p>`
+    : main ? boardBody(main, day, now, late.includes(main))
+    : busy ? busyBody(busy, ahead[0] || late[0])
+    : stops.length ? `<p class="when">Last stop</p><h2>${on.length === stops.length ? "Full jeep" : "That's the day"}</h2><p>${on.length} of ${stops.length} rode with you today. Close it with your evening review, then rest.</p>`
+    : `<h2>Your jeep is empty</h2><p>Start with one habit so small you could do it half asleep.</p><button class="btn main" data-action="new-habit">Add a habit</button>`}</section>
+      ${todo.length ? `<button class="hard" data-action="hard" aria-pressed="${!!o.hard}"><span><b>${o.hard ? "Hard day is on" : "Hard day?"}</b>${o.hard ? "Everything left is at its minimum. It all still counts." : `Shrink what's left to ${dur(todo.reduce((n, s) => n + s.mins.M, 0))} in total.`}</span><i class="tog"></i></button>` : ""}
+      ${late.filter((s) => s !== main).length ? `<section><h2>Still waiting</h2><p class="muted">These stops passed. You can still pick them up.</p>${late.filter((s) => s !== main).map((s) => `
+        <div class="row">${rider(s.area)}<span class="grow"><span class="title">${esc(s.title)}</span><span class="sub">Was ${M.fmtTime(s.at)}</span></span>${s.h ? `<button class="btn small ghost" data-action="later" data-id="${s.key}">Later</button>` : ""}<button class="btn small" data-action="open-stop" data-id="${s.key}">Now</button></div>`).join("")}</section>` : ""}
+      ${comingUp()}
     </div>
-    <button class="chip" data-action="goto" data-view="schedule">${esc(profile.name)}</button>
-  </header>
-
-  <section class="anchor">
-    <div class="eyebrow light">Start of day</div>
-    <p class="quote">“${esc(ANCHOR.text)}”</p>
-    <p class="cite">${AUTHOR}, ${WORK}, ${ANCHOR.source}</p>
-    ${entry.committedAt
-      ? `<p class="committed">✓ Committed at ${new Date(entry.committedAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</p>`
-      : `<button class="btn white" data-action="commit-day">I'll live by it today</button>`}
-    <hr>
-    <div class="eyebrow light">Today's line</div>
-    <p class="line">“${esc(line.text)}”</p>
-    <p class="cite">${line.source}</p>
-  </section>
-
-  <section class="card progress">
-    <div class="ring" style="--p:${pct}"><span>${Math.round(pct * 100)}%</span></div>
-    <div><strong>${done} of ${items.length} done</strong><p class="muted">${msg}</p></div>
-  </section>
-
-  <section class="card list">
-    ${items.length ? items.map(({ h, at }) => habitRow(h, at, day)).join("") : `<p class="muted pad">Nothing due today. Add habits in the Habits tab.</p>`}
-  </section>
-
-  <form class="card reflect" data-form="reflect" data-date="${key}">
-    <h3>Evening review</h3>
-    <div class="moods">
-      ${MOODS.map((m, i) => `<label><input type="radio" name="mood" value="${i + 1}" ${entry.mood === i + 1 ? "checked" : ""}><span>${m}</span></label>`).join("")}
+    <div class="route-col">
+      <h2>Today's route</h2>
+      <p class="muted">Tap a time to change it.</p>
+      ${route(day, stops.filter((s) => !late.includes(s)), now)}
+      ${endOfDay(day, key, now)}
     </div>
-    <textarea name="wentWell" rows="2" placeholder="What did I do well today?">${esc(entry.wentWell)}</textarea>
-    <textarea name="doBetter" rows="2" placeholder="What will I do better tomorrow?">${esc(entry.doBetter)}</textarea>
-    <button class="btn">Save review</button>
-  </form>`;
+  </div>`;
 }
 
-function habitRow(h, at, day) {
-  const st = M.statusOf(h, day, at);
-  const area = M.AREAS[h.area] || M.AREAS.mind;
-  const pace = M.paceText(h, day);
-  const s = M.streak(h);
-  const badge = { done: "Done", now: "Now", late: "Late", upcoming: "", missed: "Missed" }[st];
+/** The signboard: one thing, three sizes, one button. Also used in the sheet for any other stop. */
+function boardBody(s, day, now, late) {
+  const wait = s.at - now, type = s.h ? s.h.proof.type : "none";
+  const when = late ? `Was ${M.fmtTime(s.at)}` : wait > 0 ? `Next stop in ${dur(wait)}, ${M.fmtTime(s.at)}` : now < s.to ? `Now, until ${M.fmtTime(s.to)}` : `Now, planned for ${M.fmtTime(s.at)}`;
+  const photo = ["photo", "selfie", "screenshot"].includes(type) && s.size !== "M", words = ["text", "link"].includes(type) && s.size !== "M";
   return `
-  <button class="row ${st}" data-action="${st === "done" ? "view-proof" : "open-proof"}" data-id="${h.id}">
-    <span class="dot" style="--c:${area.color}">${st === "done" ? "✓" : ""}</span>
-    <span class="grow">
-      <span class="title">${esc(h.title)}</span>
-      <span class="sub">${M.fmtTime(at)}${pace ? " · " + pace : ""}${h.followUpMin ? "" : ""}</span>
-    </span>
-    ${s > 1 ? `<span class="streak">🔥${s}</span>` : ""}
-    ${badge ? `<span class="badge ${st}">${badge}</span>` : ""}
-  </button>`;
+  <p class="when">${when}</p>
+  <h2>${esc(s.title)}</h2>
+  ${s.back ? `<p>Missed last time, so start small. ${s.size === "M" && s.what ? `${esc(s.what)}, and` : "Any size, and"} you're back on the route.</p>` : s.what ? `<p>${esc(s.what)}</p>` : s.ride ? `<p>Do this one while you travel.</p>` : s.sub ? `<p>${esc(s.sub)}</p>` : ""}
+  <div class="sizes" role="radiogroup" aria-label="Size">${Object.entries(M.SIZES).map(([k, l]) => `<button role="radio" aria-checked="${k === s.size}" data-action="size" data-id="${s.key}" data-size="${k}"><b>${dur(s.mins[k])}</b>${l}</button>`).join("")}</div>
+  <button class="btn main" data-action="finish" data-id="${s.key}">${photo ? (type === "screenshot" ? "Add screenshot and finish" : "Take photo and finish") : words ? "Answer and finish" : "Done"}</button>
+  <div class="links">
+    ${s.h ? `<button class="link" data-action="open-time" data-what="habit" data-id="${s.key}">Change time</button><button class="link" data-action="skip" data-id="${s.key}">Not today</button>`
+    : s.study.taskId ? `<button class="link" data-action="open-study" data-id="${s.study.taskId}" data-len="${s.study.len}">Log a different time</button>` : ""}
+  </div>`;
 }
+
+function busyBody(b, next) {
+  return `<p class="when">${b.travel && b.go && b.arrive < b.to ? `Arrive by ${M.fmtTime(b.arrive)}` : `Until ${M.fmtTime(b.to)}`}</p>
+  <h2>${esc(b.title)}</h2>
+  <p>${next ? `Next stop: ${esc(next.title)}, ${M.fmtTime(next.at)}` : "Nothing else is waiting."}</p>
+  ${next ? `<button class="btn main quiet" data-action="open-stop" data-id="${next.key}">Do it early</button>` : ""}`;
+}
+
+function newPart() {
+  const n = partsOn();
+  if (partsEarned() <= n) return "";
+  const p = PARTS[n];
+  return `<section class="newpart">${partArt(n, D().settings.jeep)}<div><h2>${p.name}</h2><p>You earned this with ${p.days} good ${p.days === 1 ? "day" : "days"}. It stays, even after a bad week.</p><button class="btn small" data-action="welcome">Put it on my jeep</button></div></section>`;
+}
+
+const timeBtn = (min, what, id = "", date) => {
+  const [t, half] = M.fmtTime(min).split(" ");
+  return `<button class="time" data-action="open-time" data-what="${what}" data-id="${id}" data-date="${M.dayKey(date)}" aria-label="Change ${M.fmtTime(min)}">${t}<small>${half}</small></button>`;
+};
+const timeText = (min) => { const [t, half] = M.fmtTime(min).split(" "); return `<span class="time">${t}<small>${half}</small></span>`; };
+
+/** The day as one line from waking to sleeping. now is null when it is not today. */
+function route(day, stops, now = null) {
+  const live = now !== null, b = M.dayBounds(day), sp = M.sleepPlan(day), lunch = M.lunchFor(day), trips = M.travelFor(day), key = M.dayKey(day);
+  const home = trips.find((t) => !t.go && t.from >= 720);
+  const noLunch = !lunch && !M.lunchPlanned(day) && home && D().settings.lunchMin > 0;
+  const stop = (at, to, cls, time, inner, extra = "") => ({ at, to, cls, html: `<li class="${cls}">${time}<i class="dot"></i>${inner}${extra}</li>` });
+  const text = (title, sub = "", warn = "") => `<span class="grow"><span class="title">${title}</span>${sub ? `<span class="sub">${sub}</span>` : ""}${warn ? `<span class="sub warn">${warn}</span>` : ""}</span>`;
+  const need = M.latestWake(day);
+  let firstGo = true;
+  const rows = [
+    stop(b.wake, b.wake, "end", timeBtn(b.wake, "wake", "", day), text("Wake up", b.own ? "Your own time" : b.wakeMoved ? `${b.wake < b.usualWake ? "Earlier" : "Later"} than your usual ${M.fmtTime(b.usualWake)}` : "", b.own && b.wake > need && need < 1440 ? `${dur(b.wake - need)} less than you need to get ready and leave` : "")),
+    ...trips.map((t) => { const own = t.go && firstGo; if (t.go) firstGo = false; return stop(t.from, t.to, "small", own ? timeBtn(t.from, "leave", "", day) : timeText(t.from), text(t.go ? "Leave home" : "Travel home", t.go ? `Arrive ${M.fmtTime(t.arrive)}` : `Home ${M.fmtTime(t.to)}`, t.clash ? `${esc(t.clash)} starts while you are travelling` : "")); }),
+    ...(lunch ? [stop(lunch.from, lunch.to, "small", timeText(lunch.from), text("Lunch", `Until ${M.fmtTime(lunch.to)}`))] : []),
+    ...(noLunch ? [stop(home.from - 1, home.from, "small", timeText(home.from), text("Lunch", "", "No time to sit down. Bring food."))] : []),
+    ...stops.map((s) => {
+      const habitSub = s.done ? (s.size === "F" ? "" : `${M.SIZES[s.size]} size`) : [dur(s.mins[s.size]), s.ride ? "on the way" : "", !live && s.moved ? `usually ${M.fmtTime(s.from)}` : ""].filter(Boolean).join(", ");
+      const body = `<${live ? `button data-action="${s.done ? "view-proof" : "open-stop"}" data-id="${s.key}"` : "span"} class="grow"><span class="title">${esc(s.title)}</span>${habitSub ? `<span class="sub">${habitSub}</span>` : ""}${!s.done && s.noFit ? `<span class="sub warn">No free time. Pick a smaller size or skip it.</span>` : !s.done && s.clash ? `<span class="sub warn">Clashes with ${esc(s.clash)}</span>` : ""}</${live ? "button" : "span"}>`;
+      return { todo: !s.done, ...stop(s.at, s.to, `stop ${s.done ? "done" : ""}`, s.noFit ? `<span class="time">None</span>` : s.h ? timeBtn(s.at, "habit", s.key, day) : timeText(s.at), body, s.done ? rider(s.area) : `<span class="tile">${icon(s.area)}</span>`) };
+    }),
+    ...M.tasksOn(key).filter((t) => !t.done).map((t) => ({ todo: !M.isTest(t), ...stop(M.toMin(t.dueTime), M.toMin(t.dueTime), "stop", timeText(M.toMin(t.dueTime)), text(M.isTest(t) ? esc(t.title) : `Submit ${esc(t.title)}`, kindLine(t)), kindTile(t)) })),
+    ...M.blocksFor(day).map((x) => stop(x.from, x.to, "class", timeText(x.from), `<button class="slotcard ${x.kind === "plan" ? "mine" : ""}" style="${tint(x.name)}" data-action="${x.kind === "plan" ? "edit-plan" : "edit-block"}" data-id="${x.id}" data-date="${key}"><b>${esc(x.name)}</b><span>Until ${M.fmtTime(x.to)}${x.online ? (x.kind === "plan" ? ", at home" : ", online") : ""}${x.changed ? ", moved today" : ""}</span></button>`)),
+    stop(b.sleep, b.sleep, "end", timeBtn(b.sleep, "sleep", "", day), text("Asleep", `${dur(sp.hours)} until ${M.fmtTime(sp.up)}`, sp.short ? (sp.possible ? "" : `You get home late, so ${dur(sp.most)} is the most you can sleep`) : ""), sp.short && sp.possible && sp.best > (live ? now : 0) ? `<button class="btn small ghost" data-action="use-sleep" data-date="${key}">Use ${M.fmtTime(sp.best)}</button>` : ""),
+  ].sort((x, y) => x.at - y.at || (x.cls === "end" ? -1 : 1));
+  const past = live ? rows.filter((r) => !r.todo && r.to < now) : [], rest = rows.filter((r) => !past.includes(r));
+  if (live) for (const r of rest) if (r.at <= now && now < r.to) r.html = r.html.replace('<li class="', '<li class="current ');
+  return `${past.length ? fold("past", "Earlier today", String(past.length), `<ol class="route">${past.map((r) => r.html).join("")}</ol>`) : ""}<ol class="route">${rest.map((r) => r.html).join("")}</ol>`;
+}
+
+function endOfDay(day, key, now) {
+  const entry = M.entryFor(day), line = lineFor(day);
+  return `<div class="folds">${fold("review", "Evening review", entry.mood ? MOODS[entry.mood - 1] : "", `
+    <form data-form="reflect" data-date="${key}">
+      <div class="days moods">${MOODS.map((m, i) => `<label><input type="radio" name="mood" value="${i + 1}" ${entry.mood === i + 1 ? "checked" : ""}><span>${m}</span></label>`).join("")}</div>
+      <label>What went well<textarea name="wentWell" rows="2">${esc(entry.wentWell)}</textarea></label>
+      <label>What to do better tomorrow<textarea name="doBetter" rows="2">${esc(entry.doBetter)}</textarea></label>
+      <button class="btn">Save review</button>
+    </form>`, now >= 1140)}</div>
+  <figure class="quote"><blockquote>${esc(line.text)}</blockquote><figcaption>${AUTHOR}, ${line.source}</figcaption>
+    ${entry.committedAt ? `<p class="muted">You committed to today at ${M.fmtTime(M.nowMin(new Date(entry.committedAt)))}.</p>` : `<button class="link" data-action="commit-day">Commit to today</button>`}</figure>`;
+}
+
+/** A section that stays folded until it is needed. */
+function fold(id, title, note, body, open = false) {
+  return `<details class="fold" data-fold="${id}" ${ui.open.has(id) || (open && !ui.open.has(`-${id}`)) ? "open" : ""}><summary><span>${title}</span><span class="note">${note}</span></summary><div class="inner">${body}</div></details>`;
+}
+
+/** The next few dates, shown on Today. */
+function comingUp() {
+  const list = [
+    ...M.openTasks().map((t) => ({ date: t.due, at: t.dueTime, title: t.title, sub: kindLine(t), tile: kindTile(t), school: true })),
+    ...D().plans.filter((p) => daysUntil(p.date) >= 0).map((p) => ({ date: p.date, at: p.allDay ? "" : p.start, title: p.title, sub: planTime(p), tile: planTile })),
+  ].filter((x) => daysUntil(x.date) <= 7).sort((a, b) => (a.date + a.at).localeCompare(b.date + b.at)).slice(0, 4);
+  if (!list.length) return "";
+  return `<section><h2>Coming up</h2>${list.map((t) => `
+    <button class="row" data-action="open-date" data-date="${t.date}">${t.tile}<span class="grow"><span class="title">${esc(t.title)}</span><span class="sub">${t.sub}</span></span><span class="when ${t.school && daysUntil(t.date) <= 1 ? "warn" : ""}">${untilText(daysUntil(t.date))}</span></button>`).join("")}</section>`;
+}
+
+const pageTop = (title, right = "") => `<header class="top"><h1>${title}</h1><div>${right}<button class="gear" data-action="goto" data-view="more" aria-label="Settings">${icon("gear")}</button></div></header>`;
+
+// ======================= CALENDAR =======================
+
+function calendar(plan) {
+  const todayKey = M.dayKey(currentDay());
+  const sel = ui.calDate || todayKey;
+  const first = ui.calMonth ? M.fromKey(ui.calMonth) : new Date(M.fromKey(sel).getFullYear(), M.fromKey(sel).getMonth(), 1);
+  const start = M.weekStart(first);
+  const last = new Date(first.getFullYear(), first.getMonth() + 1, 0);
+  const cells = Math.ceil((Math.round((last - start) / 86400000) + 1) / 7) * 7;
+  const subjects = [...new Set([...D().blocks.filter((b) => b.kind === "class").map((b) => b.name), ...D().tasks.map((t) => t.subject)])].filter(Boolean);
+  const f = ui.calSubject;
+  const shown = (key) => (f === "@me" ? [] : M.tasksOn(key).filter((t) => !f || f === "@school" || t.subject === f));
+  const mine = (key) => (!f || f === "@me" ? M.plansOn(key) : []);
+  const sessionsOn = (key) => (f === "@me" ? [] : (plan.days[key] || []).filter((x) => x.taskId && (!f || f === "@school" || x.subject === f)));
+  const cell = (d) => {
+    const key = M.dayKey(d), list = shown(key), own = mine(key);
+    const study = sessionsOn(key).length > 0;
+    const marks = [...list.map((t) => `<span class="mark ${t.done ? "over" : ""}" style="${tint(t.subject)}">${icon(t.kind)}<em>${codeName(t.subject || t.title)}</em></span>`), ...own.map((p) => `<span class="mark mine">${icon("plan")}<em>${esc(p.title)}</em></span>`)];
+    const cls = ["cell", d.getMonth() !== first.getMonth() && "out", key === todayKey && "istoday", key === sel && "sel", list.some((t) => t.kind === "exam" && !t.done) && "major"].filter(Boolean).join(" ");
+    const label = `${d.toLocaleDateString("en-US", { month: "long", day: "numeric" })}${[...list.map((t) => `${t.title} ${kindLine(t)}`), ...own.map((p) => `${p.title}, personal plan`)].map((x) => `, ${x}`).join("")}${study ? ", study planned" : ""}`;
+    return `<button class="${cls}" data-action="pick-date" data-date="${key}" aria-label="${esc(label)}" aria-pressed="${key === sel}">
+      <span class="num">${d.getDate()}</span>
+      <span class="marks">${marks.slice(0, 4).join("")}${marks.length > 4 ? `<small>+${marks.length - 4}</small>` : ""}</span>
+      ${study ? `<i class="planned"></i>` : ""}</button>`;
+  };
+  const day = M.fromKey(sel);
+  const onDay = shown(sel);
+  const own = mine(sel);
+  const sessions = sessionsOn(sel);
+  const moved = own.length ? M.movedByPlans(day) : [];
+  const overlap = (p) => (p.allDay ? "" : (M.blocksFor(day).find((b) => b.id !== p.id && b.from < planEnd(p) && b.to > M.toMin(p.start)) || {}).name);
+  return `
+  <section class="cal">
+    <div class="calhead">
+      <h2>${first.toLocaleDateString("en-US", { month: "long", year: "numeric" })}</h2>
+      <div class="steps">
+        ${M.dayKey(first).slice(0, 7) !== todayKey.slice(0, 7) ? `<button class="link" data-action="cal-today">Today</button>` : ""}
+        <button class="step back" data-action="cal-month" data-to="${M.dayKey(new Date(first.getFullYear(), first.getMonth() - 1, 1))}" aria-label="Previous month"></button>
+        <button class="step" data-action="cal-month" data-to="${M.dayKey(new Date(first.getFullYear(), first.getMonth() + 1, 1))}" aria-label="Next month"></button>
+      </div>
+    </div>
+    <select class="filter" data-action="cal-subject" aria-label="Show">${[["", "Show everything"], ["@school", "School only"], ["@me", "Personal plans only"], ...subjects.map((n) => [n, `${n} only`])].map(([v, l]) => `<option value="${esc(v)}" ${v === f ? "selected" : ""}>${esc(l)}</option>`).join("")}</select>
+    <div class="month">${[1, 2, 3, 4, 5, 6, 0].map((d) => `<b>${M.DAY_NAMES[d]}</b>`).join("")}${[...Array(cells)].map((_, i) => cell(M.addDays(start, i))).join("")}</div>
+    <p class="legend">${Object.entries(M.TASK_KINDS).map(([k, l]) => `<span>${icon(k)}${l}</span>`).join("")}<span>${icon("plan")}Personal</span><span><i class="planned"></i>Study planned</span></p>
+  </section>
+  <section class="dayinfo">
+    <div class="calhead"><h2>${day.toLocaleDateString("en-US", { weekday: "long", month: "short", day: "numeric" })}</h2>
+      ${sel >= todayKey ? `<button class="btn small ghost" data-action="new-task" data-date="${sel}">Add to this day</button>` : ""}</div>
+    ${own.map((p) => `<button class="row go" data-action="edit-plan" data-id="${p.id}">${planTile}<span class="grow"><span class="title">${esc(p.title)}</span><span class="sub">${planTime(p)}${p.allDay ? ", habits and study paused" : ""}</span>${overlap(p) ? `<span class="sub warn">Overlaps ${esc(overlap(p))}</span>` : ""}</span></button>`).join("")}
+    ${onDay.map((t) => `<button class="row go ${t.done ? "done" : ""}" data-action="edit-task" data-id="${t.id}">${kindTile(t)}<span class="grow"><span class="title">${esc(t.title)}</span><span class="sub">${kindLine(t)}, ${M.fmtTime(M.toMin(t.dueTime))}</span></span></button>`).join("")}
+    ${sessions.map((x) => `<div class="row"><span class="tile">${icon("study")}</span><span class="grow"><span class="title">${esc(sessionName(x))}</span><span class="sub">${M.fmtTime(x.from)}, ${dur(x.len)}</span></span></div>`).join("")}
+    ${onDay.length || sessions.length || own.length ? "" : `<p class="muted">Nothing on this day.</p>`}
+    ${moved.length ? `<div class="moved"><h3>Moved to make room</h3>${moved.map((m) => `<p><span>${esc(m.taskId ? sessionName(m) : m.title)}</span><span>${m.from === null ? "" : `<s>${M.fmtTime(m.from)}</s> `}${m.to === null ? (m.taskId ? "another day" : "no free time") : `<b>${M.fmtTime(m.to)}</b>`}</span></p>`).join("")}</div>` : ""}
+  </section>`;
+}
+
+function viewStudy() {
+  const plan = M.studyPlan();
+  const { short } = plan;
+  const start = currentDay();
+  const week = [...Array(7)].map((_, i) => M.addDays(start, i)).map((d) => ({ d, list: M.studyFor(d) }));
+  const f = ui.calSubject;
+  const open = f === "@me" ? [] : M.openTasks().filter((t) => !f || f === "@school" || t.subject === f);
+  const finished = D().tasks.filter((t) => !M.isOpen(t));
+  const nextStudy = (t) => Object.keys(plan.days).find((k) => plan.days[k].some((x) => x.taskId === t.id && !x.done));
+  const card = (t) => {
+    const doneMin = Math.min(t.minutes, M.minutesDone(t));
+    const n = daysUntil(t.due), late = n < 0, next = nextStudy(t);
+    return `<button class="row task go" data-action="edit-task" data-id="${t.id}"><span class="left ${n <= 1 ? "warn" : ""}" style="${tint(t.subject)}"><b>${Math.abs(n)}</b> ${Math.abs(n) === 1 ? "day" : "days"}${late ? " late" : ""}</span><span class="grow">
+      <span class="title">${esc(t.title)}</span>
+      <span class="sub">${kindLine(t)}, ${shortDate(t.due)}, ${M.fmtTime(M.toMin(t.dueTime))}</span>
+      ${t.minutes ? `<span class="meter"><i style="width:${(doneMin / t.minutes) * 100}%"></i></span>
+      <span class="sub">${dur(doneMin)} of ${dur(t.minutes)} done${next && daysUntil(next) > 1 ? `, study starts ${shortDate(next)}` : ""}</span>` : ""}
+      ${late ? `<span class="sub warn">Past due</span>` : short[t.id] ? `<span class="sub warn">${dur(short[t.id])} doesn't fit before then. Start early or free up time.</span>` : ""}
+    </span></button>`;
+  };
+  return `
+  ${pageTop("Calendar", `<button class="btn small" data-action="new-task" data-date="${ui.calDate && daysUntil(ui.calDate) >= 0 ? ui.calDate : ""}">Add</button>`)}
+  <div class="cols cals"><div>${calendar(plan)}</div>
+  <div>
+  <section>
+  <h2 class="group">School deadlines</h2>
+  <div class="table">${open.length ? open.slice(0, 5).map(card).join("") : `<p class="muted">Nothing yet. Add a submission, quiz or exam and Steady will plan study time for it.</p>`}</div>
+  ${open.length > 5 ? fold("later", "Later", String(open.length - 5), open.slice(5).map(card).join("")) : ""}
+  </section>
+  <section>
+  <h2 class="group">Study plan, next 7 days</h2>
+  <div class="table">${week.map(({ d, list }) => `
+    <div class="row"><span class="time">${d.toLocaleDateString("en-US", { weekday: "short", day: "numeric" })}</span><span class="grow">
+      ${list.length ? list.map((x) => `<span class="slotline ${x.done ? "struck" : ""}" style="${tint(x.subject)}"><i></i>${M.fmtTime(x.from)} ${esc(fullName(x))}<small>${dur(x.len)}</small></span>`).join("") : `<span class="muted">No study planned</span>`}</span></div>`).join("")}</div>
+  </section>
+  </div></div>
+  <div class="folds">
+  ${finished.length ? fold("finished", "Finished and past", String(finished.length), finished.map((t) => `<button class="row" data-action="edit-task" data-id="${t.id}">${kindTile(t)}<span class="grow"><span class="title">${esc(t.title)}</span><span class="sub">${kindLine(t)}, ${shortDate(t.due)}</span></span></button>`).join("")) : ""}
+  </div>`;
+}
+
+// ======================= PLAN =======================
+
+function viewPlan() {
+  const key = planKey(), d = M.fromKey(key), o = D().overrides[key] || {}, set = D().settings, isToday = key === M.dayKey(currentDay());
+  const alarms = M.alarmsFor(d), profile = M.profileFor(d);
+  const candidates = D().habits.filter((h) => h.active && (!h.profiles.length || h.profiles.includes(profile.id)));
+  const changed = Object.values(o).some((v) => v && (typeof v !== "object" || Object.keys(v).length));
+  return `
+  ${pageTop("Plan", `<button class="btn small" data-action="new-block">Add class</button>`)}
+  <div class="modes" role="radiogroup" aria-label="Mode">${D().profiles.map((p) => `<button role="radio" aria-checked="${p.id === set.activeProfileId}" data-action="use-mode" data-id="${p.id}">${esc(p.name)}</button>`).join("")}</div>
+  <div class="cols plan">
+  <section>
+    ${D().blocks.length ? `<p class="muted">Tap a class to change it, or an empty space to add one.</p>${weekGrid()}` : `<p>No classes yet. Add them one at a time, or paste the whole list. Habits and study move around them.</p>`}
+    <p><button class="link" data-action="paste-blocks">Paste a class list</button></p>
+    <div class="folds">${fold("profiles", "Edit modes", "Wake, sleep and habit size", `
+      ${D().profiles.map((p) => `
+        <form class="profile" data-form="profile" data-id="${p.id}">
+          <label>Name<input name="name" value="${esc(p.name)}"></label>
+          <div class="pair">
+            <label>Wake<input type="time" name="wake" value="${p.wake}"></label>
+            <label>Sleep<input type="time" name="sleep" value="${p.sleep}"></label>
+            <label>Habits start at<select name="size">${Object.entries(M.SIZES).map(([k, l]) => `<option value="${k}" ${(p.size || "F") === k ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+          </div>
+          <div class="end">${D().profiles.length > 1 ? `<button type="button" class="link danger" data-action="delete-profile" data-id="${p.id}">Delete</button>` : ""}<button class="btn small">Save</button></div>
+        </form>`).join("")}
+      <button class="link" data-action="add-profile">Add a mode</button>`)}</div>
+  </section>
+  <section>
+    <div class="daynav">
+      <button class="step back" data-action="plan-step" data-delta="-1" aria-label="Previous day"></button>
+      <h2>${isToday ? "Today" : d.toLocaleDateString("en-US", { weekday: "long" })}<small>${d.toLocaleDateString("en-US", { month: "long", day: "numeric" })}</small></h2>
+      <button class="step" data-action="plan-step" data-delta="1" aria-label="Next day"></button>
+    </div>
+    ${changed ? `<p class="changed">This day has its own changes. <button class="link" data-action="clear-override">Back to the normal week</button></p>` : ""}
+    ${route(d, stopsOf(d))}
+    <div class="folds">
+      ${fold("change", "Only this day", "", `
+        <form data-form="override">
+          <label class="inline"><input type="checkbox" name="noClass" ${o.noClass ? "checked" : ""}> No classes (holiday, suspended)</label>
+          <label>Mode for this day<select name="profileId"><option value="">Same as usual</option>${D().profiles.map((p) => `<option value="${p.id}" ${o.profileId === p.id ? "selected" : ""}>${esc(p.name)}</option>`).join("")}</select></label>
+          <p class="lab">Skip these habits</p>
+          <div class="checks">${candidates.map((h) => `<label><input type="checkbox" name="skip" value="${h.id}" ${(o.skip || []).includes(h.id) ? "checked" : ""}> ${esc(h.title)}</label>`).join("")}</div>
+          <button class="btn">Save this day</button>
+        </form>`)}
+      ${fold("alarms", "Alarms", String(alarms.length), `
+        <table class="alarms">${alarms.map((a) => `<tr class="${a.kind}"><td>${M.fmtTime(M.toMin(a.time))}</td><td>${esc(a.label)}</td></tr>`).join("") || `<tr><td class="muted">No alarms</td></tr>`}</table>
+        <div class="end"><button class="link" data-action="download-alarms">Download JSON</button><button class="btn small" data-action="copy-alarms">Copy list</button></div>`)}
+    </div>
+  </section>
+  </div>`;
+}
+
+/** The class week as a grid, like the one the school gives you. Tap a class to change it. */
+function weekGrid() {
+  const blocks = D().blocks.map((b) => {
+    const from = M.toMin(b.start), to = M.toMin(b.end);
+    return { ...b, from, to: to <= from ? 1440 : to };
+  });
+  const cols = [1, 2, 3, 4, 5, 6, 0].filter((d) => (d > 0 && d < 6) || blocks.some((b) => b.days.includes(d)));
+  const first = Math.floor(Math.min(...blocks.map((b) => b.from)) / 60), last = Math.ceil(Math.max(...blocks.map((b) => b.to)) / 60);
+  const H = 40, today = M.fromKey(planKey()).getDay();
+  const hours = [...Array(last - first)].map((_, i) => first + i);
+  return `<div class="wgrid" style="--cols:${cols.length};--h:${H}px">
+    <span></span>${cols.map((d) => `<button class="gday ${d === today ? "on" : ""}" data-action="plan-dow" data-d="${d}">${M.DAY_NAMES[d]}</button>`).join("")}
+    <div class="hours">${hours.map((h) => `<span>${((h + 11) % 12) + 1} ${h < 12 || h === 24 ? "AM" : "PM"}</span>`).join("")}</div>
+    ${cols.map((d) => `<div class="col" data-d="${d}" data-first="${first}" style="height:${hours.length * H}px">${blocks.filter((b) => b.days.includes(d)).map((b) => `
+      <button class="slot ${b.kind === "class" ? "" : "other"}" data-action="edit-block" data-id="${b.id}" data-d="${d}" style="${tint(b.name)};top:${((b.from - first * 60) / 60) * H}px;height:${((b.to - b.from) / 60) * H - 2}px" aria-label="${esc(b.name)}, ${M.DAY_NAMES[d]}, ${M.fmtTime(b.from)} to ${M.fmtTime(b.to)}">
+        <span>${codeName(b.name)}</span><small>${M.fmtTime(b.from).replace(/ (.M)/, "<i>&nbsp;$1</i>")}</small></button>`).join("")}</div>`).join("")}
+  </div>`;
+}
+
+// ======================= HABITS =======================
+
+const strip = (list) => `<span class="strip" aria-hidden="true">${list.map((x) => `<i class="${x === 1 ? "y" : x === 0 ? "n" : ""}"></i>`).join("")}</span>`;
 
 function viewHabits() {
-  const groups = Object.entries(M.AREAS)
-    .map(([key, a]) => ({ key, a, list: D().habits.filter((h) => h.area === key) }))
-    .filter((g) => g.list.length);
-  const pname = (id) => (D().profiles.find((p) => p.id === id) || {}).name || "?";
+  const groups = Object.entries(M.AREAS).map(([key, a]) => ({ key, a, list: D().habits.filter((h) => h.area === key) })).filter((g) => g.list.length);
+  const offers = D().habits.map((h) => ({ h, o: M.offerFor(h) })).filter((x) => x.o).slice(0, 1);
   return `
-  <header class="top"><h1>Habits</h1><button class="btn small" data-action="new-habit">+ New</button></header>
-  ${groups.map(({ a, list }) => `
-    <h4 class="group" style="color:${a.color}">${a.label}</h4>
-    <section class="card list">
-      ${list.map((h) => `
-        <div class="row static ${h.active ? "" : "paused"}">
-          <button class="grow plain" data-action="edit-habit" data-id="${h.id}">
+  ${pageTop("Habits", `<button class="btn small" data-action="new-habit">Add habit</button>`)}
+  ${offers.length ? `<section class="offers">${offers.map(({ h, o }) => `<div>${rider(h.area)}<div><h2>${o.up ? `Ready for ${dur(o.to)}?` : `Try ${dur(o.to)} for now`}</h2><p>${esc(h.title)}: ${o.done} of ${o.due} in the last 2 weeks. ${o.up ? `That's steady. You could go from ${dur(h.sizes.F.min)} to ${dur(o.to)}.` : "A smaller size is easier to keep. You can grow it back later."}</p>
+    <div class="pair"><button class="btn small" data-action="offer" data-id="${h.id}" data-to="${o.to}">${o.up ? "Level up" : "Make it smaller"}</button><button class="btn small ghost" data-action="offer" data-id="${h.id}">Keep ${dur(h.sizes.F.min)}</button></div></div></div>`).join("")}</section>` : ""}
+  <div class="masonry">${groups.map(({ key, a, list }) => `
+    <section class="area"><header>${rider(key)}<div><h2>${a.label}</h2><p class="muted">${FOLK_NAMES[key]}</p></div></header>
+      ${list.map((h) => { const c = M.consistency(h); return `
+        <div class="row ${h.active ? "" : "paused"}">
+          <button class="grow" data-action="edit-habit" data-id="${h.id}">
             <span class="title">${esc(h.title)}</span>
-            <span class="sub">${M.cadenceLabel(h.cadence)} · ${M.timeLabel(h.time)}${h.followUpMin ? ` · follow-up +${h.followUpMin}m` : ""}</span>
-            <span class="sub">${M.PROOF_TYPES[h.proof.type]}${h.profiles.length ? " · only: " + h.profiles.map(pname).map(esc).join(", ") : ""}</span>
+            <span class="sub">${M.cadenceLabel(h.cadence)}, ${M.timeLabel(h.time)}</span>
+            <span class="sub">${dur(h.sizes.F.min)}, ${dur(h.sizes.S.min)} or ${dur(h.sizes.M.min)}</span>
+            ${c.due ? `${strip(c.list)}<span class="sub">${c.done} of ${c.due} in the last 30 days</span>` : ""}
           </button>
-          <label class="switch"><input type="checkbox" data-action="toggle-active" data-id="${h.id}" ${h.active ? "checked" : ""}><span></span></label>
-        </div>`).join("")}
-    </section>`).join("")}`;
+          <label class="switch"><input type="checkbox" data-action="toggle-active" data-id="${h.id}" aria-label="${esc(h.title)} on" ${h.active ? "checked" : ""}><span></span></label>
+        </div>`; }).join("")}
+    </section>`).join("")}</div>`;
 }
 
-function viewSchedule() {
-  const d = M.fromKey(ui.planDate);
-  const o = D().overrides[ui.planDate] || {};
-  const { wake, sleep, profile } = M.dayBounds(d);
-  const alarms = M.alarmsFor(d);
-  const candidates = D().habits.filter((h) => h.active && (!h.profiles.length || h.profiles.includes(profile.id)));
+// ======================= MY JEEP =======================
+
+function viewJeep() {
+  const day = currentDay(), now = M.nowOf(), stops = stopsOf(day), good = M.goodDays(), n = partsOn(), set = D().settings;
+  const next = PARTS.find((p) => p.days > good), prev = [...PARTS].reverse().find((p) => p.days <= good), from = prev ? prev.days : 0;
+  const start = M.weekStart(day), week = [...Array(7)].map((_, i) => M.addDays(start, i)), today = M.dayKey(day);
+  const scores = Object.entries(M.AREAS).map(([k, a]) => ({ k, a, s: M.areaScore(k, day) })).filter((x) => x.s !== null).sort((x, y) => y.s - x.s);
   return `
-  <header class="top"><h1>Schedule</h1></header>
-
-  <h4 class="group">Profiles</h4>
-  <section class="card">
-    <p class="muted">Each profile has its own wake and sleep time. Habits set "after waking" or "before sleep" move with it.</p>
-    ${D().profiles.map((p) => `
-      <form class="profile" data-form="profile" data-id="${p.id}">
-        <label class="radio"><input type="radio" name="active" data-action="activate-profile" data-id="${p.id}" ${p.id === D().settings.activeProfileId ? "checked" : ""}><span>Use</span></label>
-        <input name="name" value="${esc(p.name)}" aria-label="Profile name">
-        <div class="pair">
-          <label>Wake<input type="time" name="wake" value="${p.wake}"></label>
-          <label>Sleep<input type="time" name="sleep" value="${p.sleep}"></label>
-        </div>
-        <div class="pair">
-          <button class="btn small">Save</button>
-          ${D().profiles.length > 1 ? `<button type="button" class="btn small ghost danger" data-action="delete-profile" data-id="${p.id}">Delete</button>` : ""}
-        </div>
-      </form>`).join("")}
-    <button class="btn small ghost" data-action="add-profile">+ Add profile</button>
+  <section class="top-scene garage ${phaseOf(now)}">${road(now, stops.filter((s) => s.done).map((s) => ({ area: s.area })), stops.length, null)}
+    <header><div><h1>${good} good ${good === 1 ? "day" : "days"}</h1><p>${next ? `${next.name} in ${next.days - good} more` : "Every part is yours"}</p></div><button class="gear" data-action="goto" data-view="more" aria-label="Settings">${icon("gear")}</button></header></section>
+  ${next ? `<div class="toNext"><span class="meter"><i style="width:${((good - from) / (next.days - from)) * 100}%"></i></span></div>` : ""}
+  <p class="muted lead">A good day is 70% of your habits, at any size. Missed days never take a part away.</p>
+  ${newPart()}
+  <section><h2>Parts</h2><div class="parts">${PARTS.map((p, i) => `<figure class="${i < n ? "" : p.days <= good ? "ready" : "locked"}">${partArt(i, set.jeep)}<figcaption><b>${p.name}</b><span>${p.days <= good ? (i < n ? "On your jeep" : "Ready to put on") : `${p.days} good days`}</span></figcaption></figure>`).join("")}</div></section>
+  <div class="cols">
+  <section><h2>This week's passengers</h2>
+    <div class="weekriders">${week.map((d) => { const k = M.dayKey(d), r = k <= today ? M.dayRecord(d) : null; return `<div class="${k === today ? "on" : ""}"><span class="pile">${r ? r.areas.map((a, i) => rider(a, i)).join("") : ""}</span><b>${M.DAY_NAMES[d.getDay()]}</b><small>${r ? `${r.done}/${r.due}` : ""}</small></div>`; }).join("")}</div>
+    <h2>Balance</h2>${scores.map(({ k, a, s }) => `<div class="bar">${rider(k)}<span>${a.label}</span><span class="meter"><i style="width:${Math.round(s * 100)}%"></i></span><b>${Math.round(s * 100)}%</b></div>`).join("")}
   </section>
-
-  <h4 class="group">Plan a day</h4>
-  <form class="card" data-form="override">
-    <label>Date<input type="date" name="date" value="${ui.planDate}" data-action="plan-date"></label>
-    <label>Profile for this day
-      <select name="profileId">
-        <option value="">Default (${esc((D().profiles.find((p) => p.id === D().settings.activeProfileId) || {}).name)})</option>
-        ${D().profiles.map((p) => `<option value="${p.id}" ${o.profileId === p.id ? "selected" : ""}>${esc(p.name)}</option>`).join("")}
-      </select>
-    </label>
-    <div class="pair">
-      <label>Wake (optional)<input type="time" name="wake" value="${o.wake || ""}"></label>
-      <label>Sleep (optional)<input type="time" name="sleep" value="${o.sleep || ""}"></label>
-    </div>
-    <details ${o.skip && o.skip.length ? "open" : ""}><summary>Skip habits this day (${(o.skip || []).length})</summary>
-      <div class="checks">${candidates.map((h) => `<label><input type="checkbox" name="skip" value="${h.id}" ${(o.skip || []).includes(h.id) ? "checked" : ""}> ${esc(h.title)}</label>`).join("")}</div>
-    </details>
-    <div class="pair">
-      <button class="btn small">Save day</button>
-      ${D().overrides[ui.planDate] ? `<button type="button" class="btn small ghost" data-action="clear-override">Reset day</button>` : ""}
-    </div>
-  </form>
-
-  <h4 class="group">Alarms for ${d.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" })}</h4>
-  <section class="card">
-    <p class="muted">Wake ${M.fmtTime(wake)} · sleep ${M.fmtTime(sleep)} · ${esc(profile.name)}</p>
-    <table class="alarms">${alarms.map((a) => `<tr class="${a.kind}"><td>${M.fmtTime(M.toMin(a.time))}</td><td>${esc(a.label)}</td></tr>`).join("") || `<tr><td class="muted">No alarms</td></tr>`}</table>
-    <div class="pair">
-      <button class="btn small" data-action="copy-alarms">Copy list</button>
-      <button class="btn small ghost" data-action="download-alarms">Download JSON</button>
-    </div>
-    <p class="muted tiny">The "Sync Alarms" shortcut will read this list automatically once the server is set up.</p>
-  </section>`;
+  <section><h2>Make it yours</h2>
+    <form data-form="jeep"><label>Name on the signboard<input name="name" maxlength="14" value="${esc(set.jeep.name)}"></label>
+      <p class="lab">Paint</p><div class="paints">${Object.entries(PAINTS).map(([k, [l, c]]) => `<label><input type="radio" name="paint" value="${k}" aria-label="${l}" ${k === set.jeep.paint ? "checked" : ""}><span style="background:${c}"></span></label>`).join("")}</div>
+      <button class="btn">Save</button></form>
+    <h2>Mood</h2><div class="moodweek">${week.map((d) => { const e = M.entryFor(d); return `<div><small>${M.DAY_NAMES[d.getDay()]}</small><b>${e.mood ? MOODS[e.mood - 1] : ""}</b></div>`; }).join("")}</div>
+  </section></div>`;
 }
 
-function viewWeek() {
-  const anchor = M.addDays(new Date(), ui.weekOffset * 7);
-  const start = M.weekStart(anchor);
-  const days = [...Array(7)].map((_, i) => M.addDays(start, i));
-  const today = M.dayKey(new Date());
-  const scores = Object.entries(M.AREAS).map(([k, a]) => ({ a, s: M.areaScore(k, anchor) })).filter((x) => x.s !== null);
-  return `
-  <header class="top"><h1>Week</h1></header>
-  <section class="card switcher">
-    <button class="btn small ghost" data-action="week" data-delta="-1">‹</button>
-    <strong>${start.toLocaleDateString(undefined, { month: "short", day: "numeric" })} to ${days[6].toLocaleDateString(undefined, { month: "short", day: "numeric" })}</strong>
-    <button class="btn small ghost" data-action="week" data-delta="1" ${ui.weekOffset >= 0 ? "disabled" : ""}>›</button>
-  </section>
-
-  <section class="card">
-    <h3>Balance</h3>
-    ${scores.map(({ a, s }) => `<div class="bar"><span>${a.label}</span><div><i style="width:${Math.round(s * 100)}%;background:${a.color}"></i></div><b>${Math.round(s * 100)}%</b></div>`).join("")}
-  </section>
-
-  <section class="card grid">
-    <div class="g-head"><span></span>${days.map((d) => `<span>${M.DAY_NAMES[d.getDay()][0]}</span>`).join("")}<span>🔥</span></div>
-    ${D().habits.filter((h) => h.active).map((h) => `
-      <div class="g-row"><span class="g-title">${esc(h.title)}</span>
-        ${days.map((d) => {
-          const k = M.dayKey(d);
-          const done = M.isDone(h, d);
-          const due = h.cadence.type === "weekly" || M.isDue(h, d);
-          const cls = done ? "done" : due && k < today ? "miss" : due ? "due" : "off";
-          return `<i class="${cls}" style="--c:${(M.AREAS[h.area] || M.AREAS.mind).color}"></i>`;
-        }).join("")}
-        <b>${M.streak(h)}</b></div>`).join("")}
-  </section>
-
-  <section class="card">
-    <h3>Mood & commitment</h3>
-    <div class="moodweek">${days.map((d) => {
-      const e = M.entryFor(d);
-      return `<div><span>${e.mood ? MOODS[e.mood - 1] : "·"}</span><small>${e.committedAt ? "✓" : "○"}</small><small>${M.DAY_NAMES[d.getDay()]}</small></div>`;
-    }).join("")}</div>
-  </section>`;
-}
+// ======================= SETTINGS =======================
 
 function viewMore() {
-  const photos = D().logs.filter((l) => l.proofId).length;
+  const set = D().settings, photos = D().logs.filter((l) => l.proofId).length;
+  const num = (name, label, max = 600) => `<label>${label}<input type="number" name="${name}" min="0" max="${max}" step="5" value="${set[name]}"></label>`;
   return `
-  <header class="top"><h1>More</h1></header>
-  <section class="card">
-    <h3>Backup</h3>
-    <p class="muted">Everything is saved on this device. Export a backup before clearing Safari data or changing phones.</p>
-    <div class="pair">
-      <button class="btn small" data-action="export">Export backup</button>
-      <label class="btn small ghost file">Import<input type="file" accept="application/json" data-action="import" hidden></label>
-    </div>
-  </section>
-  <section class="card">
-    <h3>Proof photos</h3>
-    <p class="muted">${photos} photo${photos === 1 ? "" : "s"} stored. Old photos can be removed; the log and streaks stay.</p>
-    <button class="btn small ghost" data-action="clean-photos">Delete photos older than 30 days</button>
-  </section>
-  <section class="card">
-    <h3>Coming next</h3>
-    <ul class="muted">
-      <li>Sign in, so it works for anyone (Supabase Auth)</li>
-      <li>Server checks: challenge code, duplicates, time window</li>
-      <li>Personal photo model per habit (embeddings)</li>
-      <li>Sync Alarms + one Proof shortcut for iPhone</li>
-      <li>Read-only page for an accountability friend</li>
-    </ul>
-  </section>
-  <section class="card">
-    <button class="btn small ghost danger" data-action="reset">Reset everything to the starter routine</button>
-  </section>`;
+  <header class="top"><h1>Settings</h1><button class="btn small ghost" data-action="goto" data-view="today">Back</button></header>
+  <form class="settings" data-form="settings">
+    <h2>Travel and mornings</h2>
+    <div class="pair">${num("travelMin", "Usual travel, one way (min)", 240)}${num("bufferMin", "Arrive early by (min)", 120)}${num("readyMin", "Morning routine (min)", 240)}${num("lunchMin", "Lunch break (min)", 180)}</div>
+    <h2>Sleep and day end</h2>
+    <div class="pair"><label>Sleep goal (hours)<input type="number" name="sleepHours" min="4" max="12" step="0.25" value="${set.sleepGoal / 60}"></label><label>My day ends at<input type="time" name="dayEnd" value="${set.dayEnd}"></label></div>
+    <p class="muted">Anything you finish before this time still counts for the day before, which helps after a late shift.</p>
+    <h2>Study</h2>
+    <div class="pair">${num("studyMin", "On class days (min)", 360)}${num("studyMax", "Most per day (min)")}</div>
+    <h2>Semester</h2>
+    <div class="pair"><label>Starts<input type="date" name="semStart" value="${set.semStart}"></label><label>Ends<input type="date" name="semEnd" value="${set.semEnd}"></label></div>
+    <button class="btn">Save settings</button>
+  </form>
+  <section><h2>Backup</h2><p class="muted">Everything is saved on this device. Export a copy before clearing Safari data or changing phones.</p>
+    <div class="pair"><button class="btn small" data-action="export">Export backup</button><label class="btn small ghost file">Import<input type="file" accept="application/json" data-action="import" hidden></label></div></section>
+  <section><h2>Proof photos</h2><p class="muted">${photos} stored on this device.</p>
+    <div class="pair"><button class="btn small ghost" data-action="clean-photos">Delete photos older than 30 days</button><button class="btn small ghost danger" data-action="reset">Start over</button></div></section>`;
 }
 
-const VIEWS = { today: viewToday, habits: viewHabits, schedule: viewSchedule, week: viewWeek, more: viewMore };
+const VIEWS = { today: viewToday, plan: viewPlan, study: viewStudy, habits: viewHabits, jeep: viewJeep, more: viewMore };
 
 function render() {
+  M.snapshotToday();
   $("#main").innerHTML = VIEWS[ui.view]();
-  document.querySelectorAll("nav button").forEach((b) => b.classList.toggle("on", b.dataset.view === ui.view));
+  $("#main").dataset.view = ui.view;
+  document.querySelectorAll("nav button").forEach((b) => { const on = b.dataset.view === ui.view; b.classList.toggle("on", on); on ? b.setAttribute("aria-current", "page") : b.removeAttribute("aria-current"); });
 }
 
-// ======================= MODALS =======================
+// ======================= SHEETS =======================
 
 function openModal(html) {
   const dlg = $("#modal");
@@ -285,30 +547,87 @@ const closeModal = () => {
   if (dlg.open) dlg.close();
   ui.proof = null;
 };
+const sheetTop = (title) => `<header class="sheet-top"><h2>${title}</h2><button class="x" data-action="close">Close</button></header>`;
+
+function openStop(key) {
+  const day = currentDay(), now = M.nowOf(), s = stopsOf(day).find((x) => x.key === key);
+  if (!s) return closeModal();
+  openModal(`<div class="end"><button class="x" data-action="close">Close</button></div><div class="board">${boardBody(s, day, now, isLate(s, day, now))}</div>`);
+}
+
+function openMode() {
+  openModal(`${sheetTop("Mode")}<p class="muted">Each mode has its own wake time, sleep time and habit size.</p><div class="modelist">${D().profiles.map((p) => `<button data-action="use-mode" data-id="${p.id}" aria-pressed="${p.id === D().settings.activeProfileId}"><b>${esc(p.name)}</b><span>${M.fmtTime(M.toMin(p.wake))} to ${M.fmtTime(M.toMin(p.sleep))}, ${M.SIZES[p.size || "F"].toLowerCase()} size</span></button>`).join("")}</div>`);
+}
+
+/** Change any time: only this day, every week on this day, or every day. */
+function openTime(what, id, dateKey) {
+  const key = dateKey || M.dayKey(currentDay()), d = M.fromKey(key), b = M.dayBounds(d), name = d.toLocaleDateString("en-US", { weekday: "long" }), o = D().overrides[key] || {}, dow = d.getDay(), p = M.profileFor(d);
+  const h = what === "habit" && D().habits.find((x) => x.id === id);
+  const at = h ? M.plannedMinutes(h, d) : what === "leave" ? (M.travelFor(d).find((t) => t.go) || {}).from : b[what];
+  const own = h ? (o.times || {})[id] || (h.dayTimes || {})[dow] || h.autoTime : what === "leave" ? o.leave : o[what] || ((p.days || {})[dow] || {})[what];
+  const title = h ? esc(h.title) : { wake: "Wake up", sleep: "Asleep", leave: "Leave home" }[what];
+  openModal(`${sheetTop(title)}
+    <form data-form="time" data-what="${what}" data-id="${id || ""}" data-date="${key}">
+      <label>Time<input type="time" name="at" value="${M.toHHMM(at)}" required></label>
+      <div class="scope"><label><input type="radio" name="scope" value="day" checked><span>Only ${name}, ${d.toLocaleDateString("en-US", { month: "short", day: "numeric" })}</span></label>
+      ${what === "leave" ? "" : `<label><input type="radio" name="scope" value="week"><span>Every ${name}</span></label><label><input type="radio" name="scope" value="all"><span>${h ? "Every day" : `Every day in ${esc(p.name)}`}</span></label>`}</div>
+      <p class="muted">${what === "leave" ? "To change it every week, edit the class and set its travel time." : "Your time stays where you put it. Steady won't move it."}</p>
+      <button class="btn">Save time</button>
+      ${own ? `<button type="button" class="btn ghost" data-action="auto-time" data-what="${what}" data-id="${id || ""}" data-date="${key}">Use the suggested time</button>` : ""}
+    </form>`);
+}
+
+/** Finish something. Minimum never asks for proof, so a hard day stays easy. */
+async function finish(key) {
+  const day = currentDay(), s = stopsOf(day).find((x) => x.key === key), k = M.dayKey(day);
+  if (!s) return;
+  if (s.h && s.size !== "M" && s.h.proof.type !== "none") return openProof(s.h.id);
+  const before = JSON.stringify(D());
+  if (s.h) {
+    const late = M.statusOf(s.h, day, s.at) === "late";
+    D().logs.push({ id: M.uid(), habitId: s.h.id, date: k, at: Date.now(), size: s.size, min: s.mins[s.size], answer: "", proofId: null, hash: null, code: null, checks: null, status: late ? "late" : "ok", verified: false });
+  } else if (!s.study.taskId) D().reviews[k] = true;
+  else {
+    const t = D().tasks.find((x) => x.id === s.study.taskId);
+    t.log = { ...t.log, [k]: ((t.log || {})[k] || 0) + s.mins[s.size] };
+    t.sat = { ...t.sat, [k]: ((t.sat || {})[k] || 0) + 1 };
+  }
+  await boarded(s.area, () => { M.state.data = JSON.parse(before); });
+}
+async function boarded(area, undo) {
+  closeModal();
+  ui.board = null;
+  if (ui.view === "today") window.scrollTo({ top: 0, behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+  await commit();
+  const g = goalText(currentDay());
+  toast(`${FOLK_NAMES[area]} is on board. ${g ? `${g}.` : ""}`, undo, rider(area));
+}
 
 // ---------- proof ----------
 
 function openProof(habitId) {
   const h = D().habits.find((x) => x.id === habitId);
   const day = currentDay();
-  const at = M.habitMinutes(h, day);
+  const plan = M.dueList(day).find((x) => x.h.id === h.id);
+  const at = M.plannedMinutes(h, day);
   const needsPhoto = ["photo", "selfie", "screenshot"].includes(h.proof.type);
   ui.proof = { habitId, code: h.proof.challenge && needsPhoto ? P.newChallenge() : null, analysed: null };
   const capture = h.proof.type === "photo" ? 'capture="environment"' : h.proof.type === "selfie" ? 'capture="user"' : "";
   openModal(`
-    <header class="sheet-top"><h2>${esc(h.title)}</h2><button class="x" data-action="close">✕</button></header>
-    <p class="muted">Scheduled ${M.fmtTime(at)} · ${M.PROOF_TYPES[h.proof.type]}</p>
+    ${sheetTop(esc(h.title))}
+    <p class="muted">${M.fmtTime(at)}${plan && plan.moved ? `, moved from ${M.fmtTime(plan.from)}${plan.why ? ` because of ${esc(plan.why)}` : ""}` : ""}. Proof: ${M.PROOF_TYPES[h.proof.type].toLowerCase()}.</p>
     ${ui.proof.code ? `<div class="code"><small>Write this code on paper and keep it in the photo</small><b>${ui.proof.code}</b></div>` : ""}
     <form data-form="proof">
       ${needsPhoto ? `
         <label class="drop">
           <input type="file" accept="image/*" ${capture} data-action="proof-file" hidden>
-          <span id="proof-preview">📷 ${h.proof.type === "screenshot" ? "Choose screenshot" : "Take photo"}</span>
+          <span id="proof-preview">${h.proof.type === "screenshot" ? "Choose screenshot" : "Take photo"}</span>
         </label>
         <ul id="proof-checks" class="checks-list"></ul>` : ""}
       ${h.proof.type === "link" ? `<input name="link" type="url" placeholder="https://..." required>` : ""}
       ${h.proof.prompt && h.proof.type !== "none" ? `<label>${esc(h.proof.prompt)}<textarea name="answer" rows="3" ${h.proof.type === "text" || h.proof.type === "link" ? "required minlength='2'" : ""}></textarea></label>` : ""}
-      <button class="btn" id="proof-save" ${needsPhoto ? "disabled" : ""}>${h.proof.type === "none" ? "Mark done" : "Save proof"}</button>
+      <button class="btn main" id="proof-save" ${needsPhoto ? "disabled" : ""}>${h.proof.type === "none" ? "Mark done" : "Save proof"}</button>
+      <button type="button" class="link wide" data-action="just-min" data-id="${h.id}">No time? Do the ${dur(h.sizes.M.min)} minimum, no proof needed</button>
     </form>`);
 }
 
@@ -334,35 +653,22 @@ async function onProofFile(input) {
 }
 
 async function saveProof(form) {
-  const h = D().habits.find((x) => x.id === ui.proof.habitId);
-  const day = currentDay();
-  const fd = new FormData(form);
-  const a = ui.proof.analysed;
-  let proofId = null;
-  if (a) proofId = await P.storePhoto(a.blob);
-  const at = M.habitMinutes(h, day);
-  const late = M.statusOf(h, day, at) === "late";
-  const answer = [fd.get("link"), fd.get("answer")].filter(Boolean).join(" | ");
+  const h = D().habits.find((x) => x.id === ui.proof.habitId), day = currentDay(), fd = new FormData(form), a = ui.proof.analysed;
+  const proofId = a ? await P.storePhoto(a.blob) : null, size = M.sizeFor(h, day);
+  const late = M.statusOf(h, day, M.plannedMinutes(h, day)) === "late", before = JSON.stringify(D());
   D().logs.push({
-    id: M.uid(),
-    habitId: h.id,
-    date: M.dayKey(day),
-    at: Date.now(),
-    answer,
-    proofId,
-    hash: a ? a.hash : null,
-    code: ui.proof.code,
-    checks: a ? a.checks : null,
+    id: M.uid(), habitId: h.id, date: M.dayKey(day), at: Date.now(), size, min: h.sizes[size].min,
+    answer: [fd.get("link"), fd.get("answer")].filter(Boolean).join(" | "),
+    proofId, hash: a ? a.hash : null, code: ui.proof.code, checks: a ? a.checks : null,
     status: late ? "late" : "ok",
     verified: false, // the server will set this
   });
-  closeModal();
-  await commit();
-  toast(late ? `${h.title} logged (late)` : `${h.title} logged`);
+  await boarded(h.area, () => { M.state.data = JSON.parse(before); });
 }
 
 async function viewProof(habitId) {
   const h = D().habits.find((x) => x.id === habitId);
+  if (!h) return;
   const day = currentDay();
   const log = M.logsFor(habitId, M.dayKey(day)).slice(-1)[0];
   if (!log) return;
@@ -372,25 +678,149 @@ async function viewProof(habitId) {
     if (blob) img = `<img class="proof-img" src="${URL.createObjectURL(blob)}" alt="Proof photo">`;
   }
   openModal(`
-    <header class="sheet-top"><h2>${esc(h.title)}</h2><button class="x" data-action="close">✕</button></header>
-    <p class="muted">Logged ${new Date(log.at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}${log.status === "late" ? " · late" : ""}${log.code ? ` · code ${log.code}` : ""}</p>
+    ${sheetTop(esc(h.title))}
+    <p class="muted">Logged ${new Date(log.at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}${log.status === "late" ? ", late" : ""}${log.size && log.size !== "F" ? `, ${M.SIZES[log.size].toLowerCase()} size` : ""}${log.code ? `, code ${log.code}` : ""}</p>
     ${img}
     ${log.answer ? `<p class="answer">${esc(log.answer)}</p>` : ""}
     <button class="btn ghost danger" data-action="undo-log" data-id="${log.id}">Undo this check-in</button>`);
+}
+
+// ---------- assignments ----------
+
+const TITLE_HINT = { assignment: "e.g. Lab report 3", quiz: "e.g. Quiz 2", exam: "e.g. Midterm", project: "e.g. Final project" };
+
+const kindPicker = (on) => `<div class="kinds" role="radiogroup" aria-label="Type"><label class="wide"><input type="radio" name="kind" value="plan" ${on === "plan" ? "checked" : ""}><span>${icon("plan")}Personal plan</span></label>${Object.entries(M.TASK_KINDS).map(([k, l]) => `<label><input type="radio" name="kind" value="${k}" ${on === k ? "checked" : ""}><span>${icon(k)}${l}</span></label>`).join("")}</div>`;
+
+function openPlan(id, date, title = "") {
+  const p = D().plans.find((x) => x.id === id) || { title, date: date || M.dayKey(currentDay()), allDay: false, start: "14:00", end: "16:00", online: false, travel: 30 };
+  openModal(`
+    <header class="sheet-top"><h2>${id ? "Edit plan" : "Add to calendar"}</h2><button class="x" data-action="close">Close</button></header>
+    <form data-form="plan" data-id="${id || ""}">
+      ${id ? "" : kindPicker("plan")}
+      <label>What's the plan?<input name="title" value="${esc(p.title)}" placeholder="e.g. Lunch with friends" required></label>
+      <label>Date<input type="date" name="date" value="${p.date}" required></label>
+      <label class="inline"><input type="checkbox" name="allDay" ${p.allDay ? "checked" : ""}> The whole day</label>
+      <p class="muted tiny" data-allday ${p.allDay ? "" : "hidden"}>Habits and study pause that day. Your streaks are kept.</p>
+      <div data-timed ${p.allDay ? "hidden" : ""}>
+        <div class="pair">
+          <label>Starts<input type="time" name="start" value="${p.start}" required></label>
+          <label>Ends<input type="time" name="end" value="${p.end}" required></label>
+        </div>
+        <label class="inline"><input type="checkbox" name="online" ${p.online ? "checked" : ""}> At home (no travel)</label>
+        <label data-travel ${p.online ? "hidden" : ""}>Travel, one way (min)<input type="number" name="travel" min="0" max="600" step="5" value="${p.travel}" required></label>
+        <p class="muted tiny">Habits and study move to other free times that day.</p>
+      </div>
+      <button class="btn">Save</button>
+      ${id ? `<button type="button" class="btn ghost danger" data-action="delete-plan" data-id="${id}">Delete</button>` : ""}
+    </form>`);
+}
+
+function openTask(id, date, title = "", kind = "assignment") {
+  const t = D().tasks.find((x) => x.id === id) || { title, subject: ui.calSubject.startsWith("@") ? "" : ui.calSubject, kind, due: date || M.dayKey(M.addDays(currentDay(), 3)), dueTime: "23:59", minutes: M.KIND_HOURS[kind] * 60, done: false };
+  const names = [...new Set(D().blocks.filter((b) => b.kind === "class").map((b) => b.name))];
+  const other = !!t.subject && !names.includes(t.subject);
+  openModal(`
+    <header class="sheet-top"><h2>${id ? "Edit date" : "Add to calendar"}</h2><button class="x" data-action="close">Close</button></header>
+    <form data-form="task" data-id="${id || ""}">
+      ${id ? `<div class="kinds">${Object.entries(M.TASK_KINDS).map(([k, l]) => `<label><input type="radio" name="kind" value="${k}" ${t.kind === k ? "checked" : ""}><span>${icon(k)}${l}</span></label>`).join("")}</div>` : kindPicker(t.kind)}
+      ${names.length ? `<p class="lab">Subject</p>
+      <div class="days subjects">${names.map((n) => `<label style="${tint(n)}"><input type="radio" name="subject" value="${esc(n)}" ${t.subject === n ? "checked" : ""}><span>${esc(n)}</span></label>`).join("")}<label><input type="radio" name="subject" value="" ${other || !t.subject ? "checked" : ""}><span>Other</span></label></div>` : ""}
+      <label data-other ${names.length && !other && t.subject ? "hidden" : ""}>${names.length ? "Other subject (optional)" : "Subject (optional)"}<input name="subjectOther" value="${other ? esc(t.subject) : ""}"></label>
+      <label>Name<input name="title" value="${esc(t.title)}" placeholder="${TITLE_HINT[t.kind]}"></label>
+      <div class="pair">
+        <label>Date<input type="date" name="due" value="${t.due}" required></label>
+        <label><span data-timelabel>${M.isTest(t) ? "Starts at" : "Due by"}</span><input type="time" name="dueTime" value="${t.dueTime}" required></label>
+      </div>
+      <label>Hours you need to ${`<span data-verb>${M.isTest(t) ? "study" : "work on it"}</span>`}<input type="number" name="hours" min="0" max="100" step="0.25" value="${t.minutes / 60}" required></label>
+      <p class="muted tiny">Steady splits this into sessions before the date. Use 0 if you only want it on the calendar.</p>
+      ${id ? `<label class="inline"><input type="checkbox" name="done" ${t.done ? "checked" : ""}> Finished</label>` : ""}
+      <button class="btn">Save</button>
+      ${id ? `<button type="button" class="btn ghost danger" data-action="delete-task" data-id="${id}">Delete</button>` : ""}
+    </form>`);
+}
+
+/** Keep the form sensible as type, subject and date change, without touching what was typed. */
+function syncTask(f) {
+  if (f.kind.value === "plan") return openPlan(null, f.due.value, f.title.value);
+  const kind = f.kind.value, test = kind === "quiz" || kind === "exam";
+  const subject = f.subject ? f.subject.value : "";
+  if (f.subject) f.querySelector("[data-other]").hidden = !!subject;
+  f.title.placeholder = TITLE_HINT[kind];
+  f.querySelector("[data-timelabel]").textContent = test ? "Starts at" : "Due by";
+  f.querySelector("[data-verb]").textContent = test ? "study" : "work on it";
+  if (f.dataset.id) return;
+  if (!f.hours.dataset.typed) f.hours.value = M.KIND_HOURS[kind];
+  if (!f.dueTime.dataset.typed && f.due.value) f.dueTime.value = test ? M.classTime(subject, M.fromKey(f.due.value)) || "08:00" : "23:59";
+}
+
+/** For when the session was longer or shorter than planned. */
+function openStudy(taskId, len) {
+  const t = D().tasks.find((x) => x.id === taskId);
+  openModal(`${sheetTop(esc(t.title))}
+    <p class="muted">${dur(M.minutesLeft(t))} left, due ${shortDate(t.due)}</p>
+    <form data-form="study" data-id="${taskId}">
+      <label>Minutes you worked<input type="number" name="minutes" min="5" max="600" step="5" value="${len}" required></label>
+      <label class="inline"><input type="checkbox" name="done"> The whole thing is finished</label>
+      <button class="btn">Save</button>
+    </form>`);
+}
+
+// ---------- classes ----------
+
+function openBlock(id, seed = {}, dateKey = planKey()) {
+  const old = D().blocks.find((x) => x.id === id), d = M.fromKey(dateKey), meets = old && old.days.includes(d.getDay());
+  const b = { name: "", kind: "class", days: [], start: "07:30", end: "10:30", online: false, ...seed, ...old };
+  const nice = d.toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
+  openModal(`
+    <header class="sheet-top"><h2>${id ? "Edit" : "Add class or busy time"}</h2><button class="x" data-action="close">Close</button></header>
+    <form data-form="block" data-id="${id || ""}" data-date="${dateKey}">
+      ${meets ? `<div class="scope"><label><input type="radio" name="scope" value="week" checked><span>Every week</span></label><label><input type="radio" name="scope" value="day"><span>Only ${nice}</span></label></div>` : ""}
+      <div data-weekly>
+      <label>Name<input name="name" value="${esc(b.name)}" placeholder="e.g. CPE361" required></label>
+      <label>Type<select name="kind">${[["class", "Class (only during the semester)"], ["work", "Work"], ["other", "Other"]].map(([k, l]) => `<option value="${k}" ${b.kind === k ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+      <div class="days">${[1, 2, 3, 4, 5, 6, 0].map((d) => `<label><input type="checkbox" name="days" value="${d}" ${b.days.includes(d) ? "checked" : ""}><span>${M.DAY_NAMES[d]}</span></label>`).join("")}</div>
+      </div>
+      <div class="pair">
+        <label>Starts<input type="time" name="start" value="${b.start}" required></label>
+        <label>Ends<input type="time" name="end" value="${b.end}" required></label>
+      </div>
+      <div data-weekly>
+      <label class="inline"><input type="checkbox" name="online" ${b.online ? "checked" : ""}> Online or at home (no travel)</label>
+      <label data-travel ${b.online ? "hidden" : ""}>Travel, one way (min)<input type="number" name="travel" min="0" max="600" step="5" value="${b.travel ?? D().settings.travelMin}"></label>
+      </div>
+      <button class="btn">Save</button>
+      ${meets ? `<button type="button" class="btn ghost" data-action="cancel-block" data-id="${id}" data-date="${dateKey}">No class on ${nice}</button>` : ""}
+      ${id ? `<button type="button" class="btn ghost danger" data-action="delete-block" data-id="${id}">Delete from every week</button>` : ""}
+    </form>`);
+}
+
+function openPaste() {
+  openModal(`
+    <header class="sheet-top"><h2>Paste your classes</h2><button class="x" data-action="close">Close</button></header>
+    <form data-form="paste-blocks">
+      <p class="muted">One class per line: name, days, time. Add "online" at the end if there is no travel.</p>
+      <textarea name="text" rows="9" placeholder="CPE361 Mon Thu 7:30 AM - 10:30 AM&#10;ES038 Mon Thu 3:00 PM - 4:30 PM online" required></textarea>
+      <label class="inline"><input type="checkbox" name="replace"> Replace my current classes</label>
+      <button class="btn">Add classes</button>
+    </form>`);
 }
 
 // ---------- habit editor ----------
 
 function openEditor(habitId) {
   const h = habitId ? D().habits.find((x) => x.id === habitId) : null;
-  const v = h || { title: "", label: "", note: "", area: "mind", cadence: { type: "daily" }, time: { mode: "wake", minutes: 60 }, profiles: [], graceMin: 30, followUpMin: 60, proof: { type: "photo", prompt: "", challenge: true, aiCheck: false }, active: true };
+  const v = h || { sizes: { F: { what: "", min: 20 }, S: { what: "", min: 10 }, M: { what: "", min: 2 } }, title: "", label: "", note: "", area: "mind", cadence: { type: "daily" }, time: { mode: "wake", minutes: 60 }, profiles: [], graceMin: 30, followUpMin: 0, proof: { type: "none", prompt: "", challenge: false, aiCheck: false }, active: true };
   const c = v.cadence;
   const t = v.time;
   const order = [1, 2, 3, 4, 5, 6, 0];
   openModal(`
-    <header class="sheet-top"><h2>${h ? "Edit habit" : "New habit"}</h2><button class="x" data-action="close">✕</button></header>
+    <header class="sheet-top"><h2>${h ? "Edit habit" : "New habit"}</h2><button class="x" data-action="close">Close</button></header>
     <form data-form="habit" data-id="${h ? h.id : ""}" class="editor">
       <label>Name<input name="title" value="${esc(v.title)}" required></label>
+      <fieldset><legend>Three sizes</legend>
+        <p class="muted">All three count. Make the minimum so small you could do it on your worst day.</p>
+        ${Object.entries(M.SIZES).map(([k, l]) => `<div class="sizerow"><b>${l}</b><label>Minutes<input type="number" name="min${k}" min="1" max="600" value="${v.sizes[k].min}" required></label><label>What it looks like<input name="what${k}" value="${esc(v.sizes[k].what)}" placeholder="${{ F: "e.g. Full workout", S: "e.g. Brisk walk", M: "e.g. Ten squats" }[k]}"></label></div>`).join("")}
+      </fieldset>
       <label>Alarm label<input name="label" value="${esc(v.label || "")}" placeholder="e.g. READ (used for the Clock alarm)"></label>
       <label>Note<input name="note" value="${esc(v.note)}" placeholder="Optional"></label>
       <label>Area<select name="area">${Object.entries(M.AREAS).map(([k, a]) => `<option value="${k}" ${v.area === k ? "selected" : ""}>${a.label}</option>`).join("")}</select></label>
@@ -419,7 +849,22 @@ function openEditor(habitId) {
           <label>Grace (min)<input type="number" name="graceMin" min="0" max="240" step="5" value="${v.graceMin}"></label>
           <label>Follow-up after (min, 0 = none)<input type="number" name="followUpMin" min="0" max="600" step="5" value="${v.followUpMin}"></label>
         </div>
-        <div class="checks"><small class="muted">Only in these profiles (none ticked = all)</small>
+        <label class="inline"><input type="checkbox" name="auto" ${M.isAuto(v) ? "checked" : ""}> Move automatically around my classes</label>
+        <div class="pair">
+          <label>Can be done<select name="place">
+            <option value="home" ${h && M.placeOf(v) === "home" ? "selected" : ""}>At home only</option>
+            <option value="anywhere" ${!h || M.placeOf(v) === "anywhere" ? "selected" : ""}>Anywhere, even at school</option>
+            <option value="commute" ${h && M.placeOf(v) === "commute" ? "selected" : ""}>On the way, while travelling</option>
+          </select></label>
+        </div>
+        <label>Best part of the day<select name="best">
+          ${[["", "Closest to its usual time"], ["morning", "Morning"], ["afternoon", "Afternoon"], ["evening", "Evening"]].map(([k, l]) => `<option value="${k}" ${(v.best || "") === k ? "selected" : ""}>${l}</option>`).join("")}
+        </select></label>
+        <details ${Object.keys(v.dayTimes || {}).length ? "open" : ""}><summary>Set my own time on some days</summary>
+          <p class="muted tiny">Leave a day empty to keep it automatic. A time you set here never moves.</p>
+          <div class="daytimes">${order.map((d) => `<label>${M.DAY_NAMES[d]}<input type="time" name="day${d}" value="${(v.dayTimes || {})[d] || ""}"></label>`).join("")}</div>
+        </details>
+        <div class="checks"><small class="muted">Only in these modes (none ticked = all)</small>
           ${D().profiles.map((p) => `<label><input type="checkbox" name="profiles" value="${p.id}" ${v.profiles.includes(p.id) ? "checked" : ""}> ${esc(p.name)}</label>`).join("")}
         </div>
       </fieldset>
@@ -449,6 +894,11 @@ function readHabitForm(form) {
     area: fd.get("area"),
     cadence,
     time: mode === "fixed" ? { mode, at: fd.get("at") } : { mode, minutes: Number(fd.get("minutes")) || 0 },
+    auto: fd.get("auto") === "on",
+    sizes: Object.fromEntries(["F", "S", "M"].map((k) => [k, { min: Math.max(1, Number(fd.get("min" + k)) || 1), what: fd.get("what" + k).trim() }])),
+    place: fd.get("place"),
+    best: fd.get("best"),
+    dayTimes: Object.fromEntries([0, 1, 2, 3, 4, 5, 6].filter((d) => fd.get("day" + d)).map((d) => [d, fd.get("day" + d)])),
     profiles: fd.getAll("profiles"),
     graceMin: Number(fd.get("graceMin")) || 0,
     followUpMin: Number(fd.get("followUpMin")) || 0,
@@ -464,7 +914,7 @@ document.addEventListener("click", async (e) => {
   if (!el || el.tagName === "INPUT" || el.tagName === "SELECT") return;
   const id = el.dataset.id;
   switch (el.dataset.action) {
-    case "goto": ui.view = el.dataset.view; render(); window.scrollTo(0, 0); break;
+    case "goto": ui.view = el.dataset.view; ui.planDate = ui.board = null; render(); window.scrollTo(0, 0); break;
     case "close": closeModal(); break;
     case "commit-day": {
       const day = currentDay();
@@ -472,7 +922,91 @@ document.addEventListener("click", async (e) => {
       await commit();
       break;
     }
-    case "open-proof": openProof(id); break;
+    case "open-stop": openStop(id); break;
+    case "finish": await finish(id); break;
+    case "size": {
+      const inSheet = !!el.closest("dialog"), day = currentDay();
+      if (id.startsWith("study-")) ui.size[id] = el.dataset.size;
+      else setDay(day, { size: { ...(M.overrideFor(day) || {}).size, [id]: el.dataset.size } });
+      if (!inSheet) ui.board = id;
+      await commit();
+      if (inSheet) openStop(id);
+      (document.querySelector(`${inSheet ? "dialog" : ".board"} [data-size="${el.dataset.size}"]`) || document.body).focus({ preventScroll: true });
+      break;
+    }
+    case "just-min": {
+      const day = currentDay();
+      setDay(day, { size: { ...(M.overrideFor(day) || {}).size, [id]: "M" } });
+      await finish(id);
+      break;
+    }
+    case "hard": {
+      const day = currentDay(), on = !(M.overrideFor(day) || {}).hard;
+      setDay(day, { hard: on, size: {} });
+      ui.size = {};
+      await commit();
+      toast(on ? "Everything left is now at its minimum" : "Back to your normal sizes");
+      break;
+    }
+    case "skip": {
+      const day = currentDay();
+      await withUndo("Skipped for today", () => setDay(day, { skip: [...((M.overrideFor(day) || {}).skip || []), id] }));
+      break;
+    }
+    case "later": {
+      const day = currentDay(), h = D().habits.find((x) => x.id === id), at = M.nextFree(h, day, M.nowOf());
+      if (at === null) return toast("No free time left today. Try the minimum now.");
+      await withUndo(`Moved to ${M.fmtTime(at)}`, () => setDay(day, { times: { ...(M.overrideFor(day) || {}).times, [id]: M.toHHMM(at) } }));
+      break;
+    }
+    case "open-time": openTime(el.dataset.what, id, el.dataset.date); break;
+    case "auto-time": {
+      const { what, date } = el.dataset, d = M.fromKey(date), o = D().overrides[date] || {}, dow = d.getDay();
+      await withUndo("Using the suggested time", () => {
+        if (what === "habit") {
+          const h = D().habits.find((x) => x.id === id);
+          if (o.times) delete o.times[id];
+          if (h.dayTimes) delete h.dayTimes[dow];
+          if (h.autoTime) { h.time = h.autoTime.time; h.auto = h.autoTime.auto; delete h.autoTime; }
+        } else {
+          delete o[what];
+          const p = M.profileFor(d);
+          if (p.days && p.days[dow]) delete p.days[dow][what];
+        }
+      });
+      break;
+    }
+    case "use-sleep": {
+      const d = M.fromKey(el.dataset.date), at = M.sleepPlan(d).best;
+      await withUndo(`Asleep by ${M.fmtTime(at)}`, () => setDay(d, { sleep: M.toHHMM(at) }));
+      break;
+    }
+    case "open-mode": openMode(); break;
+    case "use-mode":
+      await withUndo(`${D().profiles.find((p) => p.id === id).name} is on`, () => { D().settings.activeProfileId = id; });
+      break;
+    case "offer": {
+      const h = D().habits.find((x) => x.id === id), to = Number(el.dataset.to);
+      await withUndo(to ? `Now ${dur(to)}` : `Staying at ${dur(h.sizes.F.min)}`, () => {
+        h.offerAt = M.dayKey(currentDay());
+        if (to) { h.sizes.F.min = to; h.sizes.S.min = Math.max(h.sizes.M.min, Math.round(to / 2)); }
+      });
+      break;
+    }
+    case "welcome": {
+      D().settings.welcomed = partsOn() + 1;
+      await commit();
+      window.scrollTo({ top: 0, behavior: "smooth" });
+      toast(PARTS[partsOn() - 1].line);
+      break;
+    }
+    case "undo-toast": {
+      const undo = toast.undo;
+      $("#toast").classList.remove("show");
+      toast.undo = null;
+      if (undo) { await undo(); await commit(); }
+      break;
+    }
     case "view-proof": viewProof(id); break;
     case "undo-log": {
       const log = D().logs.find((l) => l.id === id);
@@ -485,35 +1019,84 @@ document.addEventListener("click", async (e) => {
     case "new-habit": openEditor(null); break;
     case "edit-habit": openEditor(id); break;
     case "delete-habit":
-      if (confirm("Delete this habit and its history?")) {
+      await withUndo("Habit deleted", () => {
         D().habits = D().habits.filter((h) => h.id !== id);
         D().logs = D().logs.filter((l) => l.habitId !== id);
-        closeModal();
-        await commit();
-      }
+      });
       break;
+    case "new-task": openPlan(null, el.dataset.date); break;
+    case "edit-plan": openPlan(id); break;
+    case "delete-plan":
+      await withUndo("Plan deleted. Habits moved back.", () => {
+        D().plans = D().plans.filter((p) => p.id !== id);
+      });
+      break;
+    case "pick-date": {
+      ui.calDate = el.dataset.date;
+      ui.calMonth = `${ui.calDate.slice(0, 7)}-01`;
+      render();
+      document.querySelector(".cell.sel").focus({ preventScroll: true });
+      break;
+    }
+    case "open-date":
+      ui.view = "study";
+      ui.calDate = el.dataset.date;
+      ui.calMonth = `${ui.calDate.slice(0, 7)}-01`;
+      ui.calSubject = "";
+      render();
+      window.scrollTo(0, 0);
+      break;
+    case "cal-month": ui.calMonth = el.dataset.to; render(); break;
+    case "cal-today": ui.calMonth = ui.calDate = null; render(); break;
+    case "edit-task": openTask(id); break;
+    case "open-study": openStudy(id, el.dataset.len); break;
+    case "delete-task":
+      await withUndo("Deleted", () => {
+        D().tasks = D().tasks.filter((t) => t.id !== id);
+      });
+      break;
+    case "new-block": openBlock(null); break;
+    case "edit-block": {
+      const w = M.weekStart(M.fromKey(planKey()));
+      openBlock(id, {}, el.dataset.date || M.dayKey(M.addDays(w, (Number(el.dataset.d) + 6) % 7)));
+      break;
+    }
+    case "paste-blocks": openPaste(); break;
+    case "delete-block":
+      await withUndo("Class deleted", () => { D().blocks = D().blocks.filter((b) => b.id !== id); });
+      break;
+    case "cancel-block": {
+      const d = M.fromKey(el.dataset.date);
+      await withUndo("Cancelled for that day only", () => setDay(d, { off: [...((M.overrideFor(d) || {}).off || []), id] }));
+      break;
+    }
+    case "plan-dow": {
+      const d = M.fromKey(planKey());
+      ui.planDate = M.dayKey(M.addDays(M.weekStart(d), (Number(el.dataset.d) + 6) % 7));
+      render();
+      break;
+    }
     case "add-profile":
-      D().profiles.push({ id: M.uid(), name: "New profile", wake: "07:00", sleep: "23:00" });
+      D().profiles.push({ id: M.uid(), name: "New mode", wake: "07:00", sleep: "23:00" });
       await commit();
       break;
     case "delete-profile":
-      if (confirm("Delete this profile?")) {
+      await withUndo("Mode deleted", () => {
         D().profiles = D().profiles.filter((p) => p.id !== id);
         if (D().settings.activeProfileId === id) D().settings.activeProfileId = D().profiles[0].id;
         D().habits.forEach((h) => (h.profiles = h.profiles.filter((p) => p !== id)));
-        await commit();
-      }
+      });
       break;
-    case "clear-override": delete D().overrides[ui.planDate]; await commit(); break;
+    case "plan-step": ui.planDate = M.dayKey(M.addDays(M.fromKey(planKey()), Number(el.dataset.delta))); render(); break;
+    case "clear-override": await withUndo("Back to the normal week", () => { delete D().overrides[planKey()]; }); break;
     case "copy-alarms": {
-      const list = M.alarmsFor(M.fromKey(ui.planDate)).map((a) => `${M.fmtTime(M.toMin(a.time))}  ${a.label}`).join("\n");
+      const list = M.alarmsFor(M.fromKey(planKey())).map((a) => `${M.fmtTime(M.toMin(a.time))}  ${a.label}`).join("\n");
       try { await navigator.clipboard.writeText(list); toast("Alarm list copied"); } catch (_) { toast("Copy not allowed here"); }
       break;
     }
     case "download-alarms":
-      download(`alarms-${ui.planDate}.json`, { date: ui.planDate, alarms: M.alarmsFor(M.fromKey(ui.planDate)) });
+      download(`alarms-${planKey()}.json`, { date: planKey(), alarms: M.alarmsFor(M.fromKey(planKey())) });
       break;
-    case "week": ui.weekOffset = Math.min(0, ui.weekOffset + Number(el.dataset.delta)); render(); break;
     case "export": download(`steady-backup-${M.dayKey(new Date())}.json`, D()); break;
     case "clean-photos": {
       const cutoff = Date.now() - 30 * 86400000;
@@ -524,26 +1107,51 @@ document.addEventListener("click", async (e) => {
       break;
     }
     case "reset":
-      if (confirm("Reset everything? Your habits, logs and photos on this device will be replaced.")) {
-        M.state.data = M.starterState();
-        await commit();
-        toast("Reset to starter routine");
-      }
+      await withUndo("Back to the starter routine", () => { M.state.data = M.normalize(M.starterState()); });
       break;
   }
 });
 
+document.addEventListener("input", (e) => {
+  if (["hours", "dueTime", "end"].includes(e.target.name)) e.target.dataset.typed = "1";
+});
+
+document.addEventListener("toggle", (e) => {
+  const id = e.target.dataset && e.target.dataset.fold;
+  if (!id) return;
+  ui.open[e.target.open ? "add" : "delete"](id);
+  ui.open[e.target.open ? "delete" : "add"](`-${id}`); // remember when the user closed it
+}, true);
+
 document.addEventListener("change", async (e) => {
   const el = e.target;
+  if (el.form && el.form.dataset.form === "task") return syncTask(el.form);
+  if (el.form && el.form.dataset.form === "block") {
+    const f = el.form, one = f.scope && f.scope.value === "day";
+    f.querySelectorAll("[data-weekly]").forEach((x) => (x.hidden = one));
+    f.querySelector("[data-travel]").hidden = f.online.checked;
+    return;
+  }
+  if (el.form && el.form.dataset.form === "plan") {
+    const f = el.form;
+    if (f.kind && f.kind.value !== "plan") {
+      openTask(null, f.date.value, f.title.value, f.kind.value);
+      return syncTask($("#modal form"));
+    }
+    f.querySelector("[data-timed]").hidden = f.allDay.checked;
+    f.querySelector("[data-allday]").hidden = !f.allDay.checked;
+    f.querySelector("[data-travel]").hidden = f.online.checked;
+    if (el.name === "start" && !f.end.dataset.typed) f.end.value = M.toHHMM(M.toMin(f.start.value) + 120);
+    return;
+  }
   switch (el.dataset.action) {
+    case "cal-subject": ui.calSubject = el.value; render(); break;
     case "toggle-active": {
       const h = D().habits.find((x) => x.id === el.dataset.id);
       h.active = el.checked;
       await commit();
       break;
     }
-    case "activate-profile": D().settings.activeProfileId = el.dataset.id; await commit(); toast("Profile switched"); break;
-    case "plan-date": ui.planDate = el.value || M.dayKey(new Date()); render(); break;
     case "proof-file": onProofFile(el); break;
     case "cadence-type": {
       const f = el.form;
@@ -563,7 +1171,7 @@ document.addEventListener("change", async (e) => {
       try {
         const data = JSON.parse(await file.text());
         if (!data.habits || !data.profiles) throw new Error("not a backup");
-        M.state.data = data;
+        M.state.data = M.normalize(data);
         await commit();
         toast("Backup imported");
       } catch (_) {
@@ -601,17 +1209,117 @@ document.addEventListener("submit", async (e) => {
     }
     case "profile": {
       const p = D().profiles.find((x) => x.id === f.dataset.id);
-      Object.assign(p, { name: fd.get("name").trim() || p.name, wake: fd.get("wake") || p.wake, sleep: fd.get("sleep") || p.sleep });
+      Object.assign(p, { name: fd.get("name").trim() || p.name, wake: fd.get("wake") || p.wake, sleep: fd.get("sleep") || p.sleep, size: fd.get("size") });
       await commit();
-      toast("Profile saved");
+      toast("Mode saved");
+      break;
+    }
+    case "time": {
+      const { what, id, date } = f.dataset, at = fd.get("at"), scope = fd.get("scope"), d = M.fromKey(date), dow = d.getDay(), o = M.overrideFor(d) || {};
+      await withUndo(`Set to ${M.fmtTime(M.toMin(at))}`, () => {
+        if (what === "habit") {
+          const h = D().habits.find((x) => x.id === id);
+          if (scope === "day") return setDay(d, { times: { ...o.times, [id]: at } });
+          if (o.times) delete o.times[id];
+          if (scope === "week") h.dayTimes = { ...h.dayTimes, [dow]: at };
+          else { h.autoTime ||= { time: h.time, auto: h.auto }; h.time = { mode: "fixed", at }; h.auto = false; h.dayTimes = {}; }
+        } else {
+          if (scope === "day") return setDay(d, { [what]: at });
+          const p = M.profileFor(d);
+          delete o[what];
+          if (scope === "week") p.days = { ...p.days, [dow]: { ...(p.days || {})[dow], [what]: at } };
+          else { p[what] = at; for (const x of Object.values(p.days || {})) delete x[what]; }
+        }
+      });
+      break;
+    }
+    case "jeep": {
+      D().settings.jeep = { name: (fd.get("name").trim() || "STEADY").toUpperCase(), paint: fd.get("paint") };
+      await commit();
+      window.scrollTo({ top: 0, behavior: "smooth" });
+      toast("Fresh paint");
+      break;
+    }
+    case "settings": {
+      const num = (k, max) => Math.max(0, Math.min(max, Number(fd.get(k)) || 0)), semStart = fd.get("semStart"), semEnd = fd.get("semEnd");
+      if (semStart && semEnd && semEnd < semStart) return toast("The semester ends before it starts");
+      Object.assign(D().settings, { semStart, semEnd, travelMin: num("travelMin", 240), bufferMin: num("bufferMin", 120), readyMin: num("readyMin", 240), lunchMin: num("lunchMin", 180), studyMin: num("studyMin", 360), studyMax: Math.max(30, num("studyMin", 360), num("studyMax", 600)), sleepGoal: Math.round(num("sleepHours", 12) * 60) || 480, dayEnd: fd.get("dayEnd") || "03:00" });
+      await commit();
+      toast("Settings saved");
+      break;
+    }
+    case "block": {
+      if (fd.get("scope") === "day") {
+        const d = M.fromKey(f.dataset.date), start = fd.get("start"), end = fd.get("end");
+        if (end <= start) return toast("The end time must be after the start");
+        await withUndo("Moved for that day only", () => setDay(d, { moved: { ...(M.overrideFor(d) || {}).moved, [f.dataset.id]: { start, end } } }));
+        break;
+      }
+      const b = { name: fd.get("name").trim(), kind: fd.get("kind"), days: fd.getAll("days").map(Number), start: fd.get("start"), end: fd.get("end"), online: fd.get("online") === "on", travel: Math.max(0, Number(fd.get("travel")) || 0) };
+      if (b.travel === D().settings.travelMin) delete b.travel; // follow the usual travel time
+      if (!b.days.length) return toast("Pick at least one day");
+      if (b.start === b.end || (b.kind === "class" && b.end < b.start)) return toast("The end time must be after the start");
+      const old = D().blocks.find((x) => x.id === f.dataset.id);
+      if (old) { delete old.travel; Object.assign(old, b); }
+      else D().blocks.push({ id: M.uid(), ...b });
+      closeModal();
+      await commit();
+      toast("Saved. Habits moved to fit.");
+      break;
+    }
+    case "paste-blocks": {
+      const { blocks, bad } = M.parseBlocks(fd.get("text"));
+      if (bad.length) return toast(`Can't read: ${bad[0]}`);
+      if (fd.get("replace")) D().blocks = D().blocks.filter((b) => b.kind !== "class");
+      D().blocks.push(...blocks);
+      closeModal();
+      await commit();
+      toast(`${blocks.length} added. Habits moved to fit.`);
+      break;
+    }
+    case "task": {
+      const old = D().tasks.find((x) => x.id === f.dataset.id);
+      const kind = fd.get("kind");
+      const t = { title: fd.get("title").trim() || M.TASK_KINDS[kind], subject: fd.get("subject") || fd.get("subjectOther").trim(), kind, due: fd.get("due"), dueTime: fd.get("dueTime"), minutes: Math.max(0, Math.round(Number(fd.get("hours")) * 60)), done: fd.get("done") === "on" };
+      if (!old && t.due < M.dayKey(currentDay())) return toast("That date has passed");
+      if (old) Object.assign(old, t);
+      else D().tasks.push({ id: M.uid(), createdAt: Date.now(), log: {}, ...t });
+      ui.calDate = t.due;
+      ui.calMonth = `${t.due.slice(0, 7)}-01`;
+      if (ui.calSubject && ui.calSubject !== "@school" && ui.calSubject !== t.subject) ui.calSubject = "";
+      closeModal();
+      await commit();
+      toast(t.done ? "Marked finished" : t.minutes ? "Saved. Study time planned." : "Saved to your calendar");
+      break;
+    }
+    case "plan": {
+      const old = D().plans.find((x) => x.id === f.dataset.id);
+      const p = { title: fd.get("title").trim(), date: fd.get("date"), allDay: fd.get("allDay") === "on", start: fd.get("start"), end: fd.get("end"), online: fd.get("online") === "on", travel: Math.max(0, Number(fd.get("travel")) || 0) };
+      if (!p.title) return toast("Give the plan a name");
+      if (!old && p.date < M.dayKey(currentDay())) return toast("That date has passed");
+      if (!p.allDay && (p.start === p.end || (p.end < p.start && p.start < "15:00"))) return toast("The end time must be after the start");
+      if (old) Object.assign(old, p);
+      else D().plans.push({ id: M.uid(), ...p });
+      ui.calDate = p.date;
+      ui.calMonth = `${p.date.slice(0, 7)}-01`;
+      if (ui.calSubject && ui.calSubject !== "@me") ui.calSubject = "";
+      closeModal();
+      await commit();
+      const n = M.movedByPlans(M.fromKey(p.date)).length;
+      toast(p.allDay ? "Saved. Habits and study pause that day." : n ? `Saved. ${n} thing${n === 1 ? "" : "s"} moved to make room.` : "Saved. Nothing had to move.");
+      break;
+    }
+    case "study": {
+      const t = D().tasks.find((x) => x.id === f.dataset.id), key = M.dayKey(currentDay()), before = JSON.stringify(D());
+      t.log = { ...t.log, [key]: ((t.log || {})[key] || 0) + Number(fd.get("minutes")) };
+      t.sat = { ...t.sat, [key]: ((t.sat || {})[key] || 0) + 1 };
+      if (fd.get("done") === "on") t.done = true;
+      await boarded("study", () => { M.state.data = JSON.parse(before); });
       break;
     }
     case "override": {
-      const key = fd.get("date") || ui.planDate;
-      const o = { profileId: fd.get("profileId") || null, wake: fd.get("wake") || null, sleep: fd.get("sleep") || null, skip: fd.getAll("skip") };
-      if (!o.profileId && !o.wake && !o.sleep && !o.skip.length) delete D().overrides[key];
-      else D().overrides[key] = o;
-      ui.planDate = key;
+      const key = planKey(), o = { ...D().overrides[key], profileId: fd.get("profileId") || null, skip: fd.getAll("skip"), noClass: fd.get("noClass") === "on" };
+      D().overrides[key] = o;
       await commit();
       toast("Day saved");
       break;
@@ -619,9 +1327,18 @@ document.addEventListener("submit", async (e) => {
   }
 });
 
+// tap an empty space in the week to add a class there
+document.addEventListener("click", (e) => {
+  if (!e.target.classList.contains("col")) return;
+  const col = e.target, start = (Number(col.dataset.first) + Math.floor((e.offsetY / 40) * 2) / 2) * 60;
+  openBlock(null, { days: [Number(col.dataset.d)], start: M.toHHMM(start), end: M.toHHMM(Math.min(1435, start + 90)) });
+});
+// tap outside a sheet to close it
+$("#modal").addEventListener("click", (e) => { if (e.target.id === "modal") closeModal(); });
 $("#modal").addEventListener("close", () => (ui.proof = null));
 
 function download(name, obj) {
+  if (window.previewMode) return toast("Downloads work in the real app only");
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob([JSON.stringify(obj, null, 2)], { type: "application/json" }));
   a.download = name;
@@ -630,13 +1347,24 @@ function download(name, obj) {
 }
 
 // refresh statuses every minute while open
-setInterval(() => { if (!$("#modal").open && ui.view === "today") render(); }, 60000);
+// Skipped while a sheet is open or a review is half written, so nothing typed is lost.
+function followClock() {
+  if (document.hidden || $("#modal").open || ui.view !== "today") return;
+  const review = $('form[data-form="reflect"]');
+  const typing = review && [...review.querySelectorAll("textarea")].some((t) => t === document.activeElement || t.value !== t.defaultValue);
+  const picked = review && [...review.querySelectorAll("input")].some((r) => r.checked !== r.defaultChecked);
+  if (!typing && !picked) render();
+}
+setInterval(followClock, 60000);
+document.addEventListener("visibilitychange", followClock); // catch up right away when the app is opened again
 
 // ======================= START =======================
 
+$("#tabs").innerHTML = TABS.map(([v, l]) => `<button data-action="goto" data-view="${v}">${icon({ study: "tasks", plan: "schedule" }[v] || v)}${l}</button>`).join("");
 await M.load();
+if (window.previewMode) (await import("./sample.js")).seed(M, render, ui);
 render();
+M.save(); // keep today's list of what was due, even if nothing gets finished
 
-if ("serviceWorker" in navigator && location.protocol === "https:") {
-  navigator.serviceWorker.register("./sw.js").catch(() => {});
-}
+if ("serviceWorker" in navigator && location.protocol === "https:" && !window.previewMode) navigator.serviceWorker.register("./sw.js").catch(() => {});
+

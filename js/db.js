@@ -9,7 +9,7 @@ let dbPromise = null;
 const memory = { kv: new Map(), proofs: new Map() };
 
 function open() {
-  if (!("indexedDB" in window)) return Promise.resolve(null);
+  if (window.previewMode || !("indexedDB" in window)) return Promise.resolve(null);
   if (!dbPromise) {
     dbPromise = new Promise((resolve) => {
       const req = indexedDB.open(DB_NAME, DB_VERSION);
