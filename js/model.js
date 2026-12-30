@@ -2,6 +2,7 @@
 // Everything here is plain data so it can move to Supabase later
 // (each record already has an id; a user_id gets added on sync).
 
+import { STARTER } from "./reps.js";
 import { db } from "./db.js";
 
 export const AREAS = {
@@ -16,8 +17,9 @@ export const AREAS = {
 };
 
 export const PROOF_TYPES = {
-  photo: "Photo (back camera)",
-  selfie: "Selfie (front camera)",
+  workout: "Workout, counted live",
+  photo: "Live photo (back camera)",
+  selfie: "Live selfie (front camera)",
   screenshot: "Screenshot from gallery",
   text: "Text answer only",
   link: "Link + note",
@@ -136,6 +138,11 @@ export function normalize(data) {
   for (const h of data.habits) if (!h.sizes) {
     h.sizes = defaultSizes(h);
     h.title = h.title.replace(/\s+\d+\s*min\b/i, ""); // the length lives in the sizes now
+  }
+  // Exercise is counted by the camera now. This runs once, so changing it back later stays changed.
+  if (!data.settings.countedWorkouts) {
+    data.settings.countedWorkouts = true;
+    for (const h of data.habits) if (h.label === "EXERCISE" && !h.workout) { h.workout = structuredClone(STARTER); h.proof = { ...h.proof, type: "workout" }; }
   }
   return data;
 }

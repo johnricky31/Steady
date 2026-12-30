@@ -3,6 +3,9 @@ import { AUTHOR, lineFor } from "./quotes.js";
 import * as P from "./proof.js";
 import { icon } from "./icons.js";
 import * as Push from "./push.js";
+import * as R from "./reps.js";
+import { takePhoto } from "./camera.js";
+import { runWorkout } from "./workout.js";
 import { jeep, rider, partArt, PARTS, PAINTS, FOLK_NAMES } from "./jeep.js";
 
 const $ = (s, r = document) => r.querySelector(s);
@@ -190,13 +193,14 @@ function viewToday() {
 function boardBody(s, day, now, late) {
   const wait = s.at - now, type = s.h ? s.h.proof.type : "none";
   const when = late ? `Was ${M.fmtTime(s.at)}` : wait > 0 ? `Next stop in ${dur(wait)}, ${M.fmtTime(s.at)}` : now < s.to ? `Now, until ${M.fmtTime(s.to)}` : `Now, planned for ${M.fmtTime(s.at)}`;
+  const work = type === "workout" && s.h.workout ? s.h.workout : null;
   const photo = ["photo", "selfie", "screenshot"].includes(type) && s.size !== "M", words = ["text", "link"].includes(type) && s.size !== "M";
   return `
   <p class="when">${when}</p>
   <h2>${esc(s.title)}</h2>
-  ${s.back ? `<p>Missed last time, so start small. ${s.size === "M" && s.what ? `${esc(s.what)}, and` : "Any size, and"} you're back on the route.</p>` : s.what ? `<p>${esc(s.what)}</p>` : s.ride ? `<p>Do this one while you travel.</p>` : s.sub ? `<p>${esc(s.sub)}</p>` : ""}
+  ${s.back ? `<p>Missed last time, so start small. ${s.size === "M" && s.what ? `${esc(s.what)}, and` : "Any size, and"} you're back on the route.</p>` : work ? `<p>${workText(work, s.size)}</p>` : s.what ? `<p>${esc(s.what)}</p>` : s.ride ? `<p>Do this one while you travel.</p>` : s.sub ? `<p>${esc(s.sub)}</p>` : ""}
   <div class="sizes" role="radiogroup" aria-label="Size">${Object.entries(M.SIZES).map(([k, l]) => `<button role="radio" aria-checked="${k === s.size}" data-action="size" data-id="${s.key}" data-size="${k}"><b>${dur(s.mins[k])}</b>${l}</button>`).join("")}</div>
-  <button class="btn main" data-action="finish" data-id="${s.key}">${photo ? (type === "screenshot" ? "Add screenshot and finish" : "Take photo and finish") : words ? "Answer and finish" : "Done"}</button>
+  <button class="btn main" data-action="finish" data-id="${s.key}">${work ? "Start workout" : photo ? (type === "screenshot" ? "Add screenshot and finish" : "Take photo and finish") : words ? "Answer and finish" : "Done"}</button>
   <div class="links">
     ${s.h ? `<button class="link" data-action="open-time" data-what="habit" data-id="${s.key}">Change time</button><button class="link" data-action="skip" data-id="${s.key}">Not today</button>`
     : s.study.taskId ? `<button class="link" data-action="open-study" data-id="${s.study.taskId}" data-len="${s.study.len}">Log a different time</button>` : ""}
@@ -602,6 +606,7 @@ function openTime(what, id, dateKey) {
 async function finish(key) {
   const day = currentDay(), s = stopsOf(day).find((x) => x.key === key), k = M.dayKey(day);
   if (!s) return;
+  if (s.h && s.h.proof.type === "workout" && s.h.workout) return openWorkout(s.h.id); // every size is counted
   if (s.h && s.size !== "M" && s.h.proof.type !== "none") return openProof(s.h.id);
   const before = JSON.stringify(D());
   if (s.h) {
@@ -624,6 +629,46 @@ async function boarded(area, undo) {
   toast(`${FOLK_NAMES[area]} is on board. ${g ? `${g}.` : ""}`, undo, rider(area));
 }
 
+// ---------- workouts ----------
+
+/** "2 x 10 squats, 2 x 20 sec plank" */
+function workText(w, size) {
+  const seen = {};
+  for (const x of R.setsFor(w, size)) (seen[x.id] ||= { ...x, n: 0 }).n++;
+  return Object.values(seen).map((x) => `${x.n > 1 ? `${x.n} x ` : ""}${x.reps}${R.MOVES[x.id].hold ? " sec" : ""} ${R.MOVES[x.id].name.toLowerCase()}`).join(", ");
+}
+/** Two check-ins in 7 days may skip the camera, for when it breaks or there is no space. */
+const passesLeft = () => { const from = M.dayKey(M.addDays(currentDay(), -6)); return Math.max(0, 2 - D().logs.filter((l) => l.pass && l.date >= from).length); };
+
+function openWorkout(habitId) {
+  const h = D().habits.find((x) => x.id === habitId), size = M.sizeFor(h, currentDay()), sets = R.setsFor(h.workout, size), left = passesLeft();
+  const items = sets.filter((x) => x.set === 1);
+  openModal(`${sheetTop(esc(h.title))}
+    ${items.map((x) => `<div class="move"><b>${x.of > 1 ? `${x.of} x ` : ""}${R.amount(x)}</b><span><span class="title">${R.MOVES[x.id].name}${x.weight ? `, ${esc(x.weight)}` : ""}</span><span class="sub">${R.MOVES[x.id].place}</span></span></div>`).join("")}
+    <p class="muted">Lean your phone on something steady. Steady watches through the front camera, counts out loud, and saves only your numbers. No video is recorded or sent.</p>
+    <p class="warn" id="work-error" role="alert"></p>
+    <button class="btn main" data-action="start-workout" data-id="${h.id}">Start camera</button>
+    ${left ? `<button class="link wide" data-action="skip-camera" data-id="${h.id}">Finish without the camera (${left} left this week)</button>` : `<p class="muted">You've used both camera skips this week. A smaller size still counts.</p>`}`);
+}
+async function startWorkout(habitId) {
+  const h = D().habits.find((x) => x.id === habitId), size = M.sizeFor(h, currentDay()), at = Date.now();
+  let got = null;
+  if (window.previewMode) return toast("The live counter works in the real app only");
+  try { got = await runWorkout(R.setsFor(h.workout, size), h.workout.rest); }
+  catch (e) { const p = $("#work-error"); if (p) p.textContent = e.message; return; }
+  if (!got || !got.length) return;
+  // the size saved is the biggest one that was really finished
+  const did = (want) => R.setsFor(h.workout, want).every((x) => got.filter((y) => y.id === x.id && y.reps >= x.reps).length >= x.set);
+  const real = ["F", "S", "M"].find((k) => ["F", "S", "M"].indexOf(k) >= ["F", "S", "M"].indexOf(size) && did(k));
+  if (!real) return toast("Not enough for a check-in yet. One set of the first exercise is the minimum.");
+  await saveWorkout(h, real, { live: true, work: got.map(({ id, reps, weight }) => ({ id, reps, ...(weight ? { weight } : {}) })), took: Math.round((Date.now() - at) / 1000) });
+}
+async function saveWorkout(h, size, extra) {
+  const day = currentDay(), late = M.statusOf(h, day, M.plannedMinutes(h, day)) === "late", before = JSON.stringify(D());
+  D().logs.push({ id: M.uid(), habitId: h.id, date: M.dayKey(day), at: Date.now(), size, min: h.sizes[size].min, answer: "", proofId: null, hash: null, code: null, checks: null, status: late ? "late" : "ok", verified: false, ...extra });
+  await boarded(h.area, () => { M.state.data = JSON.parse(before); });
+}
+
 // ---------- proof ----------
 
 function openProof(habitId) {
@@ -632,18 +677,16 @@ function openProof(habitId) {
   const plan = M.dueList(day).find((x) => x.h.id === h.id);
   const at = M.plannedMinutes(h, day);
   const needsPhoto = ["photo", "selfie", "screenshot"].includes(h.proof.type);
-  ui.proof = { habitId, code: h.proof.challenge && needsPhoto ? P.newChallenge() : null, analysed: null };
-  const capture = h.proof.type === "photo" ? 'capture="environment"' : h.proof.type === "selfie" ? 'capture="user"' : "";
+  ui.proof = { habitId, analysed: null, live: needsPhoto && h.proof.type !== "screenshot" };
   openModal(`
     ${sheetTop(esc(h.title))}
     <p class="muted">${M.fmtTime(at)}${plan && plan.moved ? `, moved from ${M.fmtTime(plan.from)}${plan.why ? ` because of ${esc(plan.why)}` : ""}` : ""}. Proof: ${M.PROOF_TYPES[h.proof.type].toLowerCase()}.</p>
-    ${ui.proof.code ? `<div class="code"><small>Write this code on paper and keep it in the photo</small><b>${ui.proof.code}</b></div>` : ""}
     <form data-form="proof">
       ${needsPhoto ? `
-        <label class="drop">
-          <input type="file" accept="image/*" ${capture} data-action="proof-file" hidden>
-          <span id="proof-preview">${h.proof.type === "screenshot" ? "Choose screenshot" : "Take photo"}</span>
-        </label>
+        ${ui.proof.live ? `<button type="button" class="drop" data-action="live-photo"><span id="proof-preview">Open camera</span></button>` : `<label class="drop">
+          <input type="file" accept="image/*" data-action="proof-file" hidden>
+          <span id="proof-preview">Choose screenshot</span>
+        </label>`}
         <ul id="proof-checks" class="checks-list"></ul>` : ""}
       ${h.proof.type === "link" ? `<input name="link" type="url" placeholder="https://..." required>` : ""}
       ${h.proof.prompt && h.proof.type !== "none" ? `<label>${esc(h.proof.prompt)}<textarea name="answer" rows="3" ${h.proof.type === "text" || h.proof.type === "link" ? "required minlength='2'" : ""}></textarea></label>` : ""}
@@ -652,8 +695,19 @@ function openProof(habitId) {
     </form>`);
 }
 
-async function onProofFile(input) {
-  const file = input.files && input.files[0];
+/** Photos come from the live camera only, so an old picture can't be picked. */
+async function livePhoto() {
+  if (window.previewMode) return toast("The live camera works in the real app only");
+  const h = D().habits.find((x) => x.id === ui.proof.habitId);
+  try {
+    const got = await takePhoto({ facing: h.proof.type === "selfie" ? "user" : "environment", title: h.title, fingers: h.proof.challenge });
+    if (!got || !ui.proof) return;
+    ui.proof.fingers = got.fingers;
+    await onProofFile(got.blob);
+  } catch (e) { $("#proof-checks").innerHTML = `<li class="bad">${esc(e.message)}</li>`; }
+}
+
+async function onProofFile(file) {
   if (!file) return;
   $("#proof-preview").textContent = "Checking…";
   const a = await P.analysePhoto(file);
@@ -666,7 +720,7 @@ async function onProofFile(input) {
     [c.sharpness.ok, c.sharpness.ok ? "Sharp enough" : "Too blurry, hold still and retake"],
     [c.duplicate.ok, c.duplicate.ok ? "New photo" : `Looks like a photo already used on ${c.duplicate.matchDate}`],
   ];
-  if (ui.proof.code) rows.push([null, `Code ${ui.proof.code} saved with this proof (checked on the server later)`]);
+  if (ui.proof.live) rows.unshift([true, ui.proof.fingers ? `Taken live, showing ${ui.proof.fingers} ${ui.proof.fingers === 1 ? "finger" : "fingers"}` : "Taken live"]);
   $("#proof-checks").innerHTML = rows.map(([ok, t]) => `<li class="${ok === null ? "info" : ok ? "ok" : "bad"}">${t}</li>`).join("");
   const pass = c.brightness.ok && c.sharpness.ok && c.duplicate.ok;
   $("#proof-save").disabled = !pass;
@@ -680,7 +734,7 @@ async function saveProof(form) {
   D().logs.push({
     id: M.uid(), habitId: h.id, date: M.dayKey(day), at: Date.now(), size, min: h.sizes[size].min,
     answer: [fd.get("link"), fd.get("answer")].filter(Boolean).join(" | "),
-    proofId, hash: a ? a.hash : null, code: ui.proof.code, checks: a ? a.checks : null,
+    proofId, hash: a ? a.hash : null, code: null, live: ui.proof.live, fingers: ui.proof.fingers || null, checks: a ? a.checks : null,
     status: late ? "late" : "ok",
     verified: false, // the server will set this
   });
@@ -701,6 +755,7 @@ async function viewProof(habitId) {
   openModal(`
     ${sheetTop(esc(h.title))}
     <p class="muted">Logged ${new Date(log.at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}${log.status === "late" ? ", late" : ""}${log.size && log.size !== "F" ? `, ${M.SIZES[log.size].toLowerCase()} size` : ""}${log.code ? `, code ${log.code}` : ""}</p>
+    ${log.work ? `<ul class="checks-list">${log.work.map((x) => `<li class="ok">${R.MOVES[x.id] ? R.MOVES[x.id].name : x.id}: ${R.MOVES[x.id] ? R.amount(x) : x.reps}${x.weight ? `, ${esc(x.weight)}` : ""}</li>`).join("")}</ul><p class="muted">Counted live in ${dur(Math.max(1, Math.round(log.took / 60)))}.</p>` : log.pass ? `<p>Finished without the camera.</p>` : ""}
     ${img}
     ${log.answer ? `<p class="answer">${esc(log.answer)}</p>` : ""}
     <button class="btn ghost danger" data-action="undo-log" data-id="${log.id}">Undo this check-in</button>`);
@@ -892,15 +947,30 @@ function openEditor(habitId) {
 
       <fieldset><legend>Proof</legend>
         <select name="proofType">${Object.entries(M.PROOF_TYPES).map(([k, l]) => `<option value="${k}" ${v.proof.type === k ? "selected" : ""}>${l}</option>`).join("")}</select>
-        <label>Question to answer<input name="prompt" value="${esc(v.proof.prompt)}" placeholder="Optional"></label>
-        <label class="inline"><input type="checkbox" name="challenge" ${v.proof.challenge ? "checked" : ""}> Ask for a challenge code in photos</label>
-        <label class="inline muted"><input type="checkbox" name="aiCheck" ${v.proof.aiCheck ? "checked" : ""}> AI check (works once the server is set up)</label>
+        <div data-workout ${v.proof.type === "workout" ? "" : "hidden"}>${workoutEditor(v.workout || R.STARTER)}</div>
+        <div data-photo ${["photo", "selfie"].includes(v.proof.type) ? "" : "hidden"}><label class="inline"><input type="checkbox" name="challenge" ${v.proof.challenge ? "checked" : ""}> Ask me to hold up fingers in the photo</label></div>
+        <label data-prompt ${["none", "workout"].includes(v.proof.type) ? "hidden" : ""}>Question to answer<input name="prompt" value="${esc(v.proof.prompt)}" placeholder="Optional"></label>
       </fieldset>
 
       <label class="inline"><input type="checkbox" name="active" ${v.active ? "checked" : ""}> Active</label>
       <button class="btn">${h ? "Save" : "Add habit"}</button>
       ${h ? `<button type="button" class="btn ghost danger" data-action="delete-habit" data-id="${h.id}">Delete habit</button>` : ""}
     </form>`);
+}
+
+const moveRow = (x) => `<div class="moverow">
+  <label>Exercise<select name="wId">${Object.entries(R.MOVES).map(([k, m]) => `<option value="${k}" ${k === x.id ? "selected" : ""}>${m.name}</option>`).join("")}</select></label>
+  <label>Sets<input type="number" name="wSets" min="1" max="10" value="${x.sets}"></label>
+  <label><span data-unit>${R.MOVES[x.id].hold ? "Seconds" : "Reps"}</span><input type="number" name="wReps" min="1" max="300" value="${x.reps}"></label>
+  <label>Weight or band<input name="wWeight" maxlength="20" value="${esc(x.weight || "")}" placeholder="Optional"></label>
+  <button type="button" class="link danger" data-action="remove-move">Remove</button></div>`;
+const workoutEditor = (w) => `<p class="muted">Full is everything below. Short is one set of each. Minimum is one set of the first exercise, up to 10 reps.</p>
+  <div data-moves>${w.items.filter((x) => R.MOVES[x.id]).map(moveRow).join("")}</div>
+  <button type="button" class="link" data-action="add-move">Add an exercise</button>
+  <label>Rest between sets (sec)<input type="number" name="wRest" min="0" max="300" step="5" value="${w.rest}"></label>`;
+function readWorkout(fd) {
+  const num = (v, lo, hi) => Math.max(lo, Math.min(hi, Math.round(Number(v)) || lo)), sets = fd.getAll("wSets"), reps = fd.getAll("wReps"), weight = fd.getAll("wWeight");
+  return { rest: num(fd.get("wRest"), 0, 300), items: fd.getAll("wId").map((id, i) => ({ id, sets: num(sets[i], 1, 10), reps: num(reps[i], 1, 300), ...(weight[i].trim() ? { weight: weight[i].trim() } : {}) })) };
 }
 
 function readHabitForm(form) {
@@ -923,7 +993,8 @@ function readHabitForm(form) {
     profiles: fd.getAll("profiles"),
     graceMin: Number(fd.get("graceMin")) || 0,
     followUpMin: Number(fd.get("followUpMin")) || 0,
-    proof: { type: fd.get("proofType"), prompt: fd.get("prompt").trim(), challenge: fd.get("challenge") === "on", aiCheck: fd.get("aiCheck") === "on" },
+    proof: { type: fd.get("proofType"), prompt: fd.get("prompt").trim(), challenge: fd.get("challenge") === "on", aiCheck: false },
+    ...(fd.get("proofType") === "workout" ? { workout: readWorkout(fd) } : {}),
     active: fd.get("active") === "on",
   };
 }
@@ -962,6 +1033,15 @@ document.addEventListener("click", async (e) => {
       (document.querySelector(`${inSheet ? "dialog" : ".board"} [data-size="${el.dataset.size}"]`) || document.body).focus({ preventScroll: true });
       break;
     }
+    case "start-workout": await startWorkout(id); break;
+    case "skip-camera": {
+      const h = D().habits.find((x) => x.id === id);
+      if (passesLeft()) await saveWorkout(h, M.sizeFor(h, currentDay()), { pass: true });
+      break;
+    }
+    case "live-photo": await livePhoto(); break;
+    case "add-move": { const box = el.closest("form").querySelector("[data-moves]"); box.insertAdjacentHTML("beforeend", moveRow({ id: "curl", sets: 2, reps: 10 })); break; }
+    case "remove-move": { const box = el.closest("[data-moves]"); if (box.children.length > 1) el.closest(".moverow").remove(); else toast("A workout needs at least one exercise"); break; }
     case "just-min": {
       const day = currentDay();
       setDay(day, { size: { ...(M.overrideFor(day) || {}).size, [id]: "M" } });
@@ -1154,6 +1234,12 @@ document.addEventListener("toggle", (e) => {
 document.addEventListener("change", async (e) => {
   const el = e.target;
   if (el.form && el.form.dataset.form === "task") return syncTask(el.form);
+  if (el.name === "wId") el.closest(".moverow").querySelector("[data-unit]").textContent = R.MOVES[el.value].hold ? "Seconds" : "Reps";
+  if (el.name === "proofType") {
+    el.form.querySelector("[data-workout]").hidden = el.value !== "workout";
+    el.form.querySelector("[data-photo]").hidden = !["photo", "selfie"].includes(el.value);
+    el.form.querySelector("[data-prompt]").hidden = ["none", "workout"].includes(el.value);
+  }
   if (el.form && el.form.dataset.form === "block") {
     const f = el.form, one = f.scope && f.scope.value === "day";
     f.querySelectorAll("[data-weekly]").forEach((x) => (x.hidden = one));
@@ -1180,7 +1266,7 @@ document.addEventListener("change", async (e) => {
       await commit();
       break;
     }
-    case "proof-file": onProofFile(el); break;
+    case "proof-file": onProofFile(el.files && el.files[0]); break;
     case "cadence-type": {
       const f = el.form;
       f.querySelector('[data-show="days"]').hidden = el.value !== "days";
