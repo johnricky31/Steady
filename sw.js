@@ -1,8 +1,8 @@
 // Offline support: keep the app's own files, serve them when there is no internet.
-const CACHE = "steady-v3";
+const CACHE = "steady-v4";
 const FILES = [
   "./", "./index.html", "./css/style.css", "./manifest.webmanifest",
-  "./js/app.js", "./js/model.js", "./js/db.js", "./js/proof.js", "./js/quotes.js", "./js/icons.js", "./js/jeep.js",
+  "./js/app.js", "./js/model.js", "./js/db.js", "./js/proof.js", "./js/quotes.js", "./js/icons.js", "./js/jeep.js", "./js/push.js",
   "./fonts/figtree.woff2", "./fonts/passion-400.woff2", "./fonts/passion-700.woff2",
   "./icons/icon-180.png", "./icons/icon-192.png", "./icons/icon-512.png",
 ];
@@ -27,4 +27,15 @@ self.addEventListener("fetch", (e) => {
       })
       .catch(() => caches.match(e.request).then((r) => r || caches.match("./index.html")))
   );
+});
+
+// A reminder from the server. It must always show something, or the phone turns notifications off.
+self.addEventListener("push", (e) => {
+  let d = {};
+  try { d = e.data.json(); } catch {}
+  e.waitUntil(self.registration.showNotification(d.title || "Steady", { body: d.body || "", tag: d.tag || undefined, icon: "./icons/icon-192.png" }));
+});
+self.addEventListener("notificationclick", (e) => {
+  e.notification.close();
+  e.waitUntil(self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((all) => (all[0] ? all[0].focus() : self.clients.openWindow("./"))));
 });

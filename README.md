@@ -10,6 +10,12 @@ A routine app for students and working students. Your day is a jeepney route: ev
 - **Good day** = 70% of the habits due. Good days are never taken away.
 - **Plan** holds your classes, travel, wake and sleep times. Every time can be changed for one day, for every week on that day, or for every day. A time you set never moves.
 
+## Reminders
+
+Settings > Reminders. On iPhone this needs iOS 16.4 or later and Steady opened from the Home Screen icon.
+
+The phone uploads the time and text of its next 7 days of reminders. In Supabase (project `steady`), a timer runs every minute and the `push` function in `supabase/` sends what is due. Each device proves itself with its own random key, and the tables are closed to the public.
+
 ## Put it online (GitHub Pages)
 
 Upload everything in this folder to the repository root and keep the folders. Data already saved on your phone is upgraded the first time the new version opens. Export a backup first (old app: More > Export backup).
@@ -26,6 +32,7 @@ css/style.css   all styling, light and dark
 js/app.js       screens, forms, actions
 js/model.js     data, scheduling and all rules (no screen code)
 js/jeep.js      the jeepney, passengers and parts
+js/push.js      reminders (what to send, turning on and off)
 js/proof.js     photo checks
 js/db.js        storage on the device (IndexedDB)
 sw.js           offline cache
