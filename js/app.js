@@ -183,6 +183,7 @@ function viewToday() {
     <div class="route-col">
       <h2>Today's route</h2>
       <p class="muted">Tap a time to change it.</p>
+      ${fullNote(day)}
       ${route(day, stops.filter((s) => !late.includes(s)), now)}
       ${endOfDay(day, key, now)}
     </div>
@@ -253,6 +254,20 @@ function route(day, stops, now = null) {
   const past = live ? rows.filter((r) => !r.todo && r.to < now) : [], rest = rows.filter((r) => !past.includes(r));
   if (live) for (const r of rest) if (r.at <= now && now < r.to) r.html = r.html.replace('<li class="', '<li class="current ');
   return `${past.length ? fold("past", "Earlier today", String(past.length), `<ol class="route">${past.map((r) => r.html).join("")}</ol>`) : ""}<ol class="route">${rest.map((r) => r.html).join("")}</ol>`;
+}
+
+/** On a full day, say plainly what moved or got smaller, and let the user take it back. */
+function fullNote(d) {
+  const f = M.fullDay(d), key = M.dayKey(d), day = (k) => M.fromKey(k).toLocaleDateString("en-US", { weekday: "long" });
+  if (!f.left.length && !f.small.length && !f.came.length) return "";
+  const parts = [f.left.length ? `${f.left.length} moved to another day` : "", f.small.length ? `${f.small.length} made smaller` : "", f.came.length ? `${f.came.length} added from a full day` : ""].filter(Boolean);
+  const line = (text, btn) => `<li><span>${text}</span>${btn}</li>`;
+  return `<div class="fullday"><p><b>${f.left.length || f.small.length ? "This day is full." : "Helping out a full day."}</b> ${parts.join(", ").replace(/^./, (c) => c.toUpperCase())}.</p>
+    <details data-fold="full-${key}" ${ui.open.has(`full-${key}`) ? "open" : ""}><summary>See what changed</summary><ul>
+    ${f.left.map((x) => line(`<b>${esc(x.h.title)}</b> ${x.weekly ? "can wait for another day this week" : `moved to ${day(x.to)}`}`, `<button class="link" data-action="stay" data-id="${x.h.id}" data-date="${key}">Keep it here</button>`)).join("")}
+    ${f.small.map((x) => line(`<b>${esc(x.h.title)}</b> is ${M.SIZES[x.size]}, ${dur(x.h.sizes[x.size].min)}`, `<button class="link" data-action="full-size" data-id="${x.h.id}" data-date="${key}">Use Full</button>`)).join("")}
+    ${f.came.map((x) => line(`<b>${esc(x.h.title)}</b> came from ${day(x.from)}`, M.fromKey(x.from) >= M.fromKey(M.dayKey(currentDay())) ? `<button class="link" data-action="stay" data-id="${x.h.id}" data-date="${x.from}">Move it back</button>` : "")).join("")}
+    </ul></details></div>`;
 }
 
 function endOfDay(day, key, now) {
@@ -417,6 +432,7 @@ function viewPlan() {
       <button class="step" data-action="plan-step" data-delta="1" aria-label="Next day"></button>
     </div>
     ${changed ? `<p class="changed">This day has its own changes. <button class="link" data-action="clear-override">Back to the normal week</button></p>` : ""}
+    ${fullNote(d)}
     ${route(d, stopsOf(d))}
     <div class="folds">
       ${fold("change", "Only this day", "", `
@@ -517,6 +533,10 @@ function viewMore() {
   <form class="settings" data-form="settings">
     <h2>Travel and mornings</h2>
     <div class="pair">${num("travelMin", "Usual travel, one way (min)", 240)}${num("bufferMin", "Arrive early by (min)", 120)}${num("readyMin", "Morning routine (min)", 240)}${num("lunchMin", "Lunch break (min)", 180)}</div>
+    <h2>Full days</h2>
+    <p class="muted">Classes never move. On a full day, habits change time first, then day, then size.</p>
+    <label class="inline"><input type="checkbox" name="fullDays" ${set.fullDays === false ? "" : "checked"}> Adjust habits on full days</label>
+    <div class="pair">${num("freeMin", "Keep this much free time a day (min)", 240)}</div>
     <h2>Sleep and day end</h2>
     <div class="pair"><label>Sleep goal (hours)<input type="number" name="sleepHours" min="4" max="12" step="0.25" value="${set.sleepGoal / 60}"></label><label>My day ends at<input type="time" name="dayEnd" value="${set.dayEnd}"></label></div>
     <p class="muted">Anything you finish before this time still counts for the day before, which helps after a late shift.</p>
@@ -933,6 +953,7 @@ function openEditor(habitId) {
             <option value="commute" ${h && M.placeOf(v) === "commute" ? "selected" : ""}>On the way, while travelling</option>
           </select></label>
         </div>
+        <label>When a day is full<select name="full">${Object.entries(M.FULL_DAY).map(([k, l]) => `<option value="${k}" ${(v.full || "") === k ? "selected" : ""}>${l}</option>`).join("")}</select></label>
         <label>Best part of the day<select name="best">
           ${[["", "Closest to its usual time"], ["morning", "Morning"], ["afternoon", "Afternoon"], ["evening", "Evening"]].map(([k, l]) => `<option value="${k}" ${(v.best || "") === k ? "selected" : ""}>${l}</option>`).join("")}
         </select></label>
@@ -989,6 +1010,7 @@ function readHabitForm(form) {
     sizes: Object.fromEntries(["F", "S", "M"].map((k) => [k, { min: Math.max(1, Number(fd.get("min" + k)) || 1), what: fd.get("what" + k).trim() }])),
     place: fd.get("place"),
     best: fd.get("best"),
+    full: fd.get("full"),
     dayTimes: Object.fromEntries([0, 1, 2, 3, 4, 5, 6].filter((d) => fd.get("day" + d)).map((d) => [d, fd.get("day" + d)])),
     profiles: fd.getAll("profiles"),
     graceMin: Number(fd.get("graceMin")) || 0,
@@ -1042,6 +1064,16 @@ document.addEventListener("click", async (e) => {
     case "live-photo": await livePhoto(); break;
     case "add-move": { const box = el.closest("form").querySelector("[data-moves]"); box.insertAdjacentHTML("beforeend", moveRow({ id: "curl", sets: 2, reps: 10 })); break; }
     case "remove-move": { const box = el.closest("[data-moves]"); if (box.children.length > 1) el.closest(".moverow").remove(); else toast("A workout needs at least one exercise"); break; }
+    case "stay": {
+      const d = M.fromKey(el.dataset.date);
+      await withUndo(`Kept on ${d.toLocaleDateString("en-US", { weekday: "long" })}`, () => setDay(d, { stay: [...((M.overrideFor(d) || {}).stay || []), id] }));
+      break;
+    }
+    case "full-size": {
+      const d = M.fromKey(el.dataset.date);
+      await withUndo("Back to Full", () => setDay(d, { size: { ...(M.overrideFor(d) || {}).size, [id]: "F" } }));
+      break;
+    }
     case "just-min": {
       const day = currentDay();
       setDay(day, { size: { ...(M.overrideFor(day) || {}).size, [id]: "M" } });
@@ -1362,7 +1394,7 @@ document.addEventListener("submit", async (e) => {
     case "settings": {
       const num = (k, max) => Math.max(0, Math.min(max, Number(fd.get(k)) || 0)), semStart = fd.get("semStart"), semEnd = fd.get("semEnd");
       if (semStart && semEnd && semEnd < semStart) return toast("The semester ends before it starts");
-      Object.assign(D().settings, { semStart, semEnd, travelMin: num("travelMin", 240), bufferMin: num("bufferMin", 120), readyMin: num("readyMin", 240), lunchMin: num("lunchMin", 180), studyMin: num("studyMin", 360), studyMax: Math.max(30, num("studyMin", 360), num("studyMax", 600)), sleepGoal: Math.round(num("sleepHours", 12) * 60) || 480, dayEnd: fd.get("dayEnd") || "03:00" });
+      Object.assign(D().settings, { semStart, semEnd, travelMin: num("travelMin", 240), bufferMin: num("bufferMin", 120), readyMin: num("readyMin", 240), lunchMin: num("lunchMin", 180), freeMin: num("freeMin", 240), fullDays: fd.get("fullDays") === "on", studyMin: num("studyMin", 360), studyMax: Math.max(30, num("studyMin", 360), num("studyMax", 600)), sleepGoal: Math.round(num("sleepHours", 12) * 60) || 480, dayEnd: fd.get("dayEnd") || "03:00" });
       await commit();
       toast("Settings saved");
       break;

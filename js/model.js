@@ -133,7 +133,7 @@ export function normalize(data) {
   data.tasks ||= [];
   data.plans ||= [];
   data.reviews ||= {};
-  data.settings = { travelMin: 90, bufferMin: 15, readyMin: 60, lunchMin: 45, studyMin: 60, studyMax: 180, sleepGoal: 480, dayEnd: "03:00", semStart: "", semEnd: "", ...data.settings };
+  data.settings = { travelMin: 90, bufferMin: 15, readyMin: 60, lunchMin: 45, studyMin: 60, studyMax: 180, sleepGoal: 480, freeMin: 45, dayEnd: "03:00", semStart: "", semEnd: "", ...data.settings };
   data.settings.jeep = { name: "STEADY", paint: "red", ...data.settings.jeep };
   for (const h of data.habits) if (!h.sizes) {
     h.sizes = defaultSizes(h);
@@ -168,7 +168,7 @@ export function sizeFor(h, date) {
   const o = overrideFor(date) || {};
   if (o.size && o.size[h.id]) return o.size[h.id];
   if (o.hard || comeback(h, date)) return "M";
-  return profileFor(date).size || "F";
+  return autoSize(h, date) || profileFor(date).size || "F";
 }
 export const lenOn = (h, date) => h.sizes[sizeFor(h, date)].min;
 
@@ -189,7 +189,11 @@ export function wasDue(h, date) {
   return e && e.due ? e.due.includes(h.id) : isDue(h, date);
 }
 export function snapshotToday() {
+  refresh();
   const d = currentDay(), key = dayKey(d);
+  // remember this week's moves, so a habit that left Tuesday is still expected on Saturday
+  const wk = dayKey(weekStart(d)), old = dayKey(addDays(d, -70));
+  S().moves = { ...Object.fromEntries(Object.entries(S().moves || {}).filter(([k]) => k > old)), [wk]: weekPlan(d).moves };
   S().days[key] = { date: key, ...S().days[key], due: S().habits.filter((h) => h.cadence.type !== "weekly" && isDue(h, d)).map((h) => h.id) };
 }
 
@@ -576,8 +580,10 @@ export function movedByPlans(date) {
   ];
   const after = read(), all = S().plans;
   S().plans = all.filter((p) => p.date !== key);
+  refresh();
   const before = read();
   S().plans = all;
+  refresh();
   const out = [], seen = new Set();
   for (const b of before) {
     if (seen.has(b.id)) continue;
@@ -593,6 +599,98 @@ export function studyFor(date) {
   return studyPlan(date).days[dayKey(date)] || [];
 }
 
+// ---------- full days ----------
+// Classes can't move, so habits do. When a day is full, in this order:
+// another free time that day, then another day this week, then a smaller size.
+
+/** What a habit may do on a full day: "" (Steady decides), "shrink" (stay on its day) or "keep" (never change). */
+export const FULL_DAY = { "": "Move it to another day, or make it smaller", shrink: "Keep the day, make it smaller", keep: "Never change it" };
+
+let weeks = new Map();
+/** Forget worked out weeks. Called whenever something may have changed. */
+export const refresh = () => { weeks = new Map(); };
+const autoSize = (h, date) => (weekPlan(date).sizes[dayKey(date)] || {})[h.id];
+
+/** Free minutes left in a day at home, between waking and the bedtime routine. */
+export function freeTime(date, items = planDay(date)) {
+  const { wake, sleep } = dayBounds(date), lunch = lunchFor(date), end = sleep - 45;
+  const used = [...busyFor(date, "home"), ...studyFor(date), ...(lunch ? [lunch] : []), ...items.filter((x) => !x.noFit).map((x) => ({ from: x.at, to: x.at + lenOn(x.h, date) }))].sort((a, b) => a.from - b.from);
+  let at = wake, free = 0;
+  for (const u of used) { if (u.from > at) free += Math.min(u.from, end) - at > 0 ? Math.min(u.from, end) - at : 0; at = Math.max(at, u.to); }
+  return free + Math.max(0, end - at);
+}
+
+/** Works out one week: { moves: [{ id, from, to, weekly }], sizes: { day: { habit: size } } }. */
+export function weekPlan(date) {
+  const start = weekStart(date), wk = dayKey(start);
+  if (weeks.has(wk)) return weeks.get(wk);
+  const today = currentDay(), todayKey = dayKey(today), alive = (id) => S().habits.find((h) => h.id === id && h.active);
+  // days that are over keep what was decided then
+  const W = { moves: ((S().moves || {})[wk] || []).filter((m) => m.from < todayKey && alive(m.id)), sizes: {} };
+  weeks.set(wk, W); // set first: the steps below ask for this same week while it is being worked out
+  if (S().settings.fullDays === false) return W;
+  const days = [0, 1, 2, 3, 4, 5, 6].map((i) => addDays(start, i)).filter((d) => dayKey(d) >= todayKey);
+  for (const d of days) settle(d, days, W);
+  return W;
+}
+
+function settle(date, days, W) {
+  const key = dayKey(date), o = overrideFor(date) || {};
+  if (isDayOff(date) || o.hard || (!blocksFor(date).length && !studyFor(date).length)) return;
+  const stuck = new Set(), keep = S().settings.freeMin;
+  for (let n = 0; n < 60; n++) {
+    const items = planDay(date), open = items.filter((x) => x.auto && !stuck.has(x.h.id) && x.h.full !== "keep" && !(o.size || {})[x.h.id] && !isDone(x.h, date));
+    let x = open.find((i) => i.noFit);
+    if (!x && freeTime(date, items) < keep) x = open.filter((i) => lenOn(i.h, date) >= 10).sort((a, b) => lenOn(b.h, date) - lenOn(a.h, date))[0]; // no room to breathe: start with the longest
+    if (!x) return;
+    if (!moveAway(x.h, date, days, W, o) && !shrink(x.h, date, W)) stuck.add(x.h.id);
+  }
+}
+
+function moveAway(h, date, days, W, o) {
+  const key = dayKey(date);
+  if (h.full === "shrink" || h.cadence.type === "daily" || (o.stay || []).includes(h.id)) return false;
+  if (W.moves.some((m) => m.id === h.id && m.to === key)) return false; // it already moved once
+  const later = days.filter((d) => dayKey(d) > key), earlier = days.filter((d) => dayKey(d) < key).reverse();
+  if (h.cadence.type === "weekly") { // "3x a week" can skip this day while enough days are left
+    const left = later.filter((d) => appliesOn(h, d));
+    if (left.length < h.cadence.times - doneInWeek(h, date)) return false;
+    W.moves.push({ id: h.id, from: key, to: dayKey(left[0]), weekly: true });
+    return true;
+  }
+  for (const d of [...later, ...earlier]) {
+    if (isDue(h, d) || normallyDue(h, d) || !appliesOn(h, d) || isDone(h, d)) continue;
+    if (h.area === "body") { // leave rest days: never more than 3 days in a row
+      let run = 1;
+      const wk = dayKey(weekStart(d)), on = (x) => (dayKey(weekStart(x)) === wk ? isDue(h, x) : normallyDue(h, x)); // never plan another week from here
+      for (let i = 1; run < 4 && on(addDays(d, -i)); i++) run++;
+      for (let i = 1; run < 4 && on(addDays(d, i)); i++) run++;
+      if (run > 3) continue;
+    }
+    const move = { id: h.id, from: key, to: dayKey(d) };
+    W.moves.push(move);
+    const items = planDay(d), there = items.find((x) => x.h.id === h.id);
+    if (there && !there.noFit && !items.some((x) => x.noFit) && freeTime(d, items) >= S().settings.freeMin) return true;
+    W.moves.splice(W.moves.indexOf(move), 1);
+  }
+  return false;
+}
+
+function shrink(h, date, W) {
+  const now = sizeFor(h, date), next = { F: "S", S: "M" }[now], key = dayKey(date);
+  if (!next || h.sizes[next].min >= h.sizes[now].min) return false;
+  (W.sizes[key] ||= {})[h.id] = next;
+  return true;
+}
+
+/** What a full day changed, for showing it: habits that left, arrived, or got smaller. */
+export function fullDay(date) {
+  const key = dayKey(date), W = weekPlan(date), name = (id) => S().habits.find((h) => h.id === id);
+  const list = (test) => W.moves.filter(test).map((m) => ({ h: name(m.id), from: m.from, to: m.to, weekly: m.weekly })).filter((x) => x.h);
+  const small = Object.entries(W.sizes[key] || {}).map(([id, size]) => ({ h: name(id), size })).filter((x) => x.h && sizeFor(x.h, date) === x.size && isDue(x.h, date));
+  return { left: list((m) => m.from === key && !isDone(name(m.id) || { id: "" }, date)), came: list((m) => m.to === key && !m.weekly), small };
+}
+
 /** Plan one day: every due habit gets the free time closest to its usual time.
  *  Returns [{ h, at, from, moved, why, clash, noFit }] sorted by time. */
 export function planDay(date) {
@@ -603,13 +701,11 @@ export function planDay(date) {
     return { h, from: habitMinutes(h, date), auto: !pinned && isAuto(h) };
   });
   const study = studyFor(date);
-  const plan = blocksFor(date).length > 0 || due.some((h) => h.best) || study.length > 0;
   const lunch = lunchFor(date);
   const taken = [...study.map((x) => ({ from: x.from, to: x.to, name: "study time" })), ...(lunch ? [{ ...lunch, name: "lunch" }] : [])];
   const rank = (x) => (!x.auto ? 0 : x.h.time.mode === "sleep" ? 1 : 2);
   for (const x of [...items].sort((a, b) => rank(a) - rank(b) || a.from - b.from)) {
     x.at = x.from;
-    if (!plan) continue;
     const { h } = x;
     const len = lenOn(h, date);
     const ride = x.auto && placeOf(h) === "commute" && travelFor(date).find((t) => t.to - t.from >= len + 10 && !hits(taken, t.from + 10, t.from + 10 + len));
@@ -723,7 +819,16 @@ export function appliesOn(h, date) {
   return true;
 }
 
+/** Due on this date, after full days passed habits on to other days. */
 export function isDue(h, date) {
+  const key = dayKey(date), moves = weekPlan(date).moves;
+  if (moves.some((m) => m.id === h.id && m.from === key)) return isDone(h, date);
+  if (moves.some((m) => m.id === h.id && m.to === key && !m.weekly)) return appliesOn(h, date);
+  return normallyDue(h, date);
+}
+
+/** Due by its own days, before any moving. */
+function normallyDue(h, date) {
   if (!appliesOn(h, date)) return false;
   const c = h.cadence;
   if (c.type === "days") return c.days.includes(date.getDay());

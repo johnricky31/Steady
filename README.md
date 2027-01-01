@@ -10,6 +10,8 @@ A routine app for students and working students. Your day is a jeepney route: ev
 - **Good day** = 70% of the habits due. Good days are never taken away.
 - **Plan** holds your classes, travel, wake and sleep times. Every time can be changed for one day, for every week on that day, or for every day. A time you set never moves.
 
+- **Full days:** classes never move. Habits change time first, then day (in the same week), then size. Settings > Full days turns this off.
+
 ## Reminders
 
 Settings > Reminders. On iPhone this needs iOS 16.4 or later and Steady opened from the Home Screen icon.
