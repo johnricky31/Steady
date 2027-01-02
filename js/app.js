@@ -6,6 +6,7 @@ import * as Push from "./push.js";
 import * as R from "./reps.js";
 import { takePhoto } from "./camera.js";
 import { runWorkout } from "./workout.js";
+import { viewSetup, setupClick, setupChange, setupSubmit } from "./setup.js";
 import { jeep, rider, partArt, PARTS, PAINTS, FOLK_NAMES } from "./jeep.js";
 
 const $ = (s, r = document) => r.querySelector(s);
@@ -107,7 +108,7 @@ function road(now, on, seats, next) {
   const phase = phaseOf(now), t = Math.min(1, Math.max(0, (now - 315) / 795));
   const go = on.some((p) => p.fresh);
   return `<div class="scene ${go ? "go" : ""}" aria-hidden="true">
-    <i class="sun" style="left:${(12 + t * 76).toFixed(0)}%;top:${(58 - Math.sin(Math.PI * t) * 44).toFixed(0)}%"></i>
+    <i class="sun" style="left:${(12 + t * 76).toFixed(0)}%;top:${(58 - Math.sin(Math.PI * t) * 27).toFixed(0)}%"></i>
     ${phase === "night" ? [[6, 38], [17, 46], [31, 33], [42, 41], [71, 36], [82, 45], [93, 32]].map(([x, y]) => `<i class="star" style="left:${x}%;top:${y}%"></i>`).join("") : `<i class="cloud" style="left:44%;top:26%"></i><i class="cloud b" style="left:76%;top:40%"></i>`}
     ${LAND}<i class="asphalt"></i>
     <div class="ride">${jeep({ on, seats, parts: partsOn(), name, paint })}${next ? `<span class="wait">${rider(next, on.length)}<i></i></span>` : ""}</div></div>`;
@@ -120,14 +121,13 @@ const STUDY_WHAT = { F: "", S: "One focused round.", M: "Open it and do one item
 
 /** Habits and study sessions of a day as one list of stops. */
 function stopsOf(day) {
-  const o = M.overrideFor(day) || {};
   return [
     ...M.dueList(day).map((x) => {
       const size = M.sizeFor(x.h, day), done = M.isDone(x.h, day);
       return { ...x, key: x.h.id, title: x.h.title, area: x.h.area, size, mins: Object.fromEntries(Object.entries(x.h.sizes).map(([k, v]) => [k, v.min])), what: x.h.sizes[size].what, done, to: x.at + x.h.sizes[size].min, back: !done && M.comeback(x.h, day) };
     }),
     ...M.studyFor(day).map((x, i) => {
-      const key = `study-${i}`, size = ui.size[key] || (o.hard ? "M" : "F"), mins = studyMin(x);
+      const key = `study-${i}`, size = ui.size[key] || "F", mins = studyMin(x);
       return { study: x, key, title: sessionName(x), area: "study", size, mins, what: STUDY_WHAT[size], done: x.done, at: x.from, to: x.from + x.len, sub: x.taskId && x.subject && !M.isTest(x) ? x.subject : "" };
     }),
   ].sort((a, b) => a.at - b.at);
@@ -139,71 +139,92 @@ const fixedOf = (day) => [
 ].sort((a, b) => a.at - b.at);
 
 function goalText(day) {
-  const r = M.dayRecord(day), need = Math.ceil(r.due * 0.7) - r.done;
-  return !r.due ? "" : need > 0 ? `${need} more ${need === 1 ? "habit" : "habits"} for a good day` : "Good day reached";
+  const r = M.dayResult(day);
+  if (!r.due) return "";
+  if (r.need > 0) return `${r.need} more ${r.need === 1 ? "habit" : "habits"} for a good day`;
+  if (!r.real) return r.strict ? "Now one strict habit at Short or Full" : "Now one habit at Short or Full";
+  return "Good day reached";
 }
+
+/** Habits counted all day, like glasses of water. */
+const counters = (day) => M.countersOn(day).map((h) => {
+  const n = M.countOf(h, day), goal = h.count.goal, m = M.marks(h);
+  return `<div class="counter">${rider(h.area)}<span class="grow"><span class="title">${esc(h.title)}</span><span class="sub">${n} of ${goal} ${esc(h.count.unit)}${n >= goal ? ", done" : n >= m.M ? ", counts already" : ""}</span>
+    <span class="dots" aria-hidden="true">${[...Array(goal)].map((_, i) => `<i class="${i < n ? "y" : ""}"></i>`).join("")}</span></span>
+    ${n < goal ? `<button class="plus" data-action="count-add" data-id="${h.id}" aria-label="Add one to ${esc(h.title)}">+</button>` : ""}</div>`;
+}).join("");
 
 function viewToday() {
   const day = currentDay(), now = M.nowOf(), key = M.dayKey(day);
-  const stops = stopsOf(day), fixed = fixedOf(day), o = M.overrideFor(day) || {};
+  const stops = stopsOf(day), fixed = fixedOf(day), all = M.countersOn(day), res = M.dayResult(day);
   const todo = stops.filter((s) => !s.done && !s.noFit), late = todo.filter((s) => isLate(s, day, now));
   const busy = fixed.find((f) => f.at <= now && now < f.to);
   const ahead = todo.filter((s) => !late.includes(s));
   const cur = ahead.find((s) => s.at <= now && now < s.to) || (busy ? null : ahead[0]) || (busy ? null : late[0]);
   const picked = todo.find((s) => s.key === ui.board);
   const main = picked || cur;
-  const was = ui.aboard, on = stops.filter((s) => s.done).map((s) => ({ area: s.area, key: s.key, fresh: !!was && was.day === key && !was.set.has(s.key) }));
+  const was = ui.aboard, on = [...stops.filter((s) => s.done), ...all.filter((h) => M.isDone(h, day)).map((h) => ({ area: h.area, key: h.id }))].map((s) => ({ area: s.area, key: s.key, fresh: !!was && was.day === key && !was.set.has(s.key) }));
   ui.aboard = { day: key, set: new Set(on.map((p) => p.key)) };
   const leave = M.travelFor(day).find((t) => t.go && t.from > now && t.from - now <= 180);
   const nextArea = (main || ahead[0] || late[0] || {}).area;
   const off = M.isDayOff(day) && M.plansOn(key).find((p) => p.allDay);
 
+  // everything still open, once: what passed first, then what is coming
+  const left = [...late, ...ahead].filter((s) => s !== main), seats = stops.length + all.length, wide = matchMedia("(min-width: 860px)").matches;
+  const row = (s) => `<button class="row" data-action="open-stop" data-id="${s.key}"><span class="tile">${icon(s.area)}</span><span class="grow"><span class="title">${esc(s.title)}</span><span class="sub">${late.includes(s) ? `Was ${M.fmtTime(s.at)}` : M.fmtTime(s.at)}</span></span><span class="when">${s.h && M.isTiny(s.h) ? "1 tap" : dur(s.mins[s.size])}</span></button>`;
+
   return `
   <section class="top-scene ${phaseOf(now)}">
-    ${road(now, on, stops.length, nextArea)}
+    ${road(now, on, seats, nextArea)}
     <header>
-      <div><h1>${day.toLocaleDateString("en-US", { weekday: "long" })}</h1><p>${day.toLocaleDateString("en-US", { month: "long", day: "numeric" })}, ${M.fmtTime(now)}</p></div>
-      ${leave ? `<p class="leave"><b>${dur(leave.from - now)}</b> until you leave</p>` : `<button class="chip" data-action="open-mode">${esc(M.profileFor(day).name)}</button>`}
+      <div><h1>${day.toLocaleDateString("en-US", { weekday: "long" })}</h1><p>${day.toLocaleDateString("en-US", { month: "short", day: "numeric" })}, ${M.fmtTime(now)}</p></div>
+      <div class="head-right">${leave ? `<p class="leave"><b>${dur(leave.from - now)}</b> until you leave</p>` : D().profiles.length > 1 ? `<button class="chip" data-action="open-mode">${esc(M.profileFor(day).name)}</button>` : ""}<button class="gear" data-action="goto" data-view="more" aria-label="Settings">${icon("gear")}</button></div>
     </header>
   </section>
-  <p class="goal"><b>${on.length} of ${stops.length} on board</b><span>${goalText(day)}</span></p>
-  ${newPart()}
+  <p class="goal"><b>${res.due ? `${res.done} of ${res.due} habits` : ""}</b><span>${goalText(day)}</span></p>
   <div class="cols today">
     <div class="side">
       <section class="board">${off ? `<p class="when">All day</p><h2>${esc(off.title)}</h2><p>Habits and study are paused. Today never counts as a miss.</p>`
     : main ? boardBody(main, day, now, late.includes(main))
     : busy ? busyBody(busy, ahead[0] || late[0])
-    : stops.length ? `<p class="when">Last stop</p><h2>${on.length === stops.length ? "Full jeep" : "That's the day"}</h2><p>${on.length} of ${stops.length} rode with you today. Close it with your evening review, then rest.</p>`
-    : `<h2>Your jeep is empty</h2><p>Start with one habit so small you could do it half asleep.</p><button class="btn main" data-action="new-habit">Add a habit</button>`}</section>
-      ${todo.length ? `<button class="hard" data-action="hard" aria-pressed="${!!o.hard}"><span><b>${o.hard ? "Hard day is on" : "Hard day?"}</b>${o.hard ? "Everything left is at its minimum. It all still counts." : `Shrink what's left to ${dur(todo.reduce((n, s) => n + s.mins.M, 0))} in total.`}</span><i class="tog"></i></button>` : ""}
-      ${late.filter((s) => s !== main).length ? `<section><h2>Still waiting</h2><p class="muted">These stops passed. You can still pick them up.</p>${late.filter((s) => s !== main).map((s) => `
-        <div class="row">${rider(s.area)}<span class="grow"><span class="title">${esc(s.title)}</span><span class="sub">Was ${M.fmtTime(s.at)}</span></span>${s.h ? `<button class="btn small ghost" data-action="later" data-id="${s.key}">Later</button>` : ""}<button class="btn small" data-action="open-stop" data-id="${s.key}">Now</button></div>`).join("")}</section>` : ""}
-      ${comingUp()}
+    : all.some((h) => !M.isDone(h, day)) ? `<p class="when">All stops done</p><h2>${esc(all.find((h) => !M.isDone(h, day)).title)}</h2><p>That's what's left, a little at a time until bed.</p>`
+    : seats ? `<p class="when">Last stop</p><h2>${on.length === seats ? "Full jeep" : "That's the day"}</h2><p>${on.length} of ${seats} rode with you today. Close it with your evening review, then rest.</p>`
+    : D().habits.length ? `<h2>Nothing due today</h2><p>Your next habits are in Plan.</p>` : `<h2>Your jeep is empty</h2><p>Start with one habit so small you could do it half asleep.</p><button class="btn main" data-action="new-habit">Add a habit</button>`}</section>
+      ${off ? "" : counters(day)}
+      ${newPart() || asks()}
+      ${left.length && !off ? `<section class="todo"><h2>Left today</h2>${left.slice(0, 4).map(row).join("")}${left.length > 4 ? fold("more", `${left.length - 4} more`, "", left.slice(4).map(row).join("")) : ""}</section>` : ""}
     </div>
     <div class="route-col">
-      <h2>Today's route</h2>
-      <p class="muted">Tap a time to change it.</p>
       ${fullNote(day)}
-      ${route(day, stops.filter((s) => !late.includes(s)), now)}
-      ${endOfDay(day, key, now)}
+      <div class="folds">${fold("route", "Full day", `${stops.length} ${stops.length === 1 ? "stop" : "stops"}`, `<p class="muted">Tap a time to change it.</p>${route(day, stops, now)}`, wide)}${endOfDay(day, key, now)}</div>
+      ${comingUp()}
+      ${quote(day)}
     </div>
   </div>`;
 }
 
+/** One small request at a time: choosing strict habits once, or backing up every two weeks. */
+function asks() {
+  const set = D().settings, ago = (k) => (k ? (Date.now() - k) / 864e5 : 999);
+  if (set.askStrict) return `<section class="ask"><h2>Which habits should be strict?</h2><p>Strict means the camera checks it every time, even at Minimum. Everything else is now one tap.</p><button class="btn small" data-action="ask-strict">Choose</button></section>`;
+  if (!window.previewMode && D().logs.length >= 15 && ago(set.exportedAt) > 14 && ago(set.askedBackup) > 5) return `<section class="ask"><h2>Keep your progress safe</h2><p>Everything is only on this device. If it's lost, so are your ${D().logs.length} check-ins.</p><div class="pair"><button class="btn small" data-action="export">Export backup</button><button class="btn small ghost" data-action="backup-later">Later</button></div></section>`;
+  return "";
+}
+
 /** The signboard: one thing, three sizes, one button. Also used in the sheet for any other stop. */
 function boardBody(s, day, now, late) {
-  const wait = s.at - now, type = s.h ? s.h.proof.type : "none";
+  const wait = s.at - now, check = s.h && M.checkOf(s.h), tiny = s.h && M.isTiny(s.h), passes = M.passesLeft();
   const when = late ? `Was ${M.fmtTime(s.at)}` : wait > 0 ? `Next stop in ${dur(wait)}, ${M.fmtTime(s.at)}` : now < s.to ? `Now, until ${M.fmtTime(s.to)}` : `Now, planned for ${M.fmtTime(s.at)}`;
-  const work = type === "workout" && s.h.workout ? s.h.workout : null;
-  const photo = ["photo", "selfie", "screenshot"].includes(type) && s.size !== "M", words = ["text", "link"].includes(type) && s.size !== "M";
+  const work = check === "workout" && s.h.workout ? s.h.workout : null;
+  const text = s.back && !tiny ? `Missed last time, so start small. ${s.size === "M" && s.what ? `${s.what}, and` : "Any size, and"} you're back on the route.` : work ? workText(work, s.size) : s.what || (s.ride ? "Do this one while you travel." : s.sub || "");
   return `
-  <p class="when">${when}</p>
+  <p class="when">${when}${check ? ` <span class="badge">Strict</span>` : ""}</p>
   <h2>${esc(s.title)}</h2>
-  ${s.back ? `<p>Missed last time, so start small. ${s.size === "M" && s.what ? `${esc(s.what)}, and` : "Any size, and"} you're back on the route.</p>` : work ? `<p>${workText(work, s.size)}</p>` : s.what ? `<p>${esc(s.what)}</p>` : s.ride ? `<p>Do this one while you travel.</p>` : s.sub ? `<p>${esc(s.sub)}</p>` : ""}
-  <div class="sizes" role="radiogroup" aria-label="Size">${Object.entries(M.SIZES).map(([k, l]) => `<button role="radio" aria-checked="${k === s.size}" data-action="size" data-id="${s.key}" data-size="${k}"><b>${dur(s.mins[k])}</b>${l}</button>`).join("")}</div>
-  <button class="btn main" data-action="finish" data-id="${s.key}">${work ? "Start workout" : photo ? (type === "screenshot" ? "Add screenshot and finish" : "Take photo and finish") : words ? "Answer and finish" : "Done"}</button>
+  ${text ? `<p>${esc(text)}</p>` : ""}
+  ${tiny ? "" : `<div class="sizes" role="radiogroup" aria-label="Size">${Object.entries(M.SIZES).map(([k, l]) => `<button role="radio" aria-checked="${k === s.size}" data-action="size" data-id="${s.key}" data-size="${k}"><b>${dur(s.mins[k])}</b>${l}</button>`).join("")}</div>`}
+  <button class="btn main" data-action="finish" data-id="${s.key}">${work ? "Start workout" : check ? "Take photo and finish" : "Done"}</button>
   <div class="links">
-    ${s.h ? `<button class="link" data-action="open-time" data-what="habit" data-id="${s.key}">Change time</button><button class="link" data-action="skip" data-id="${s.key}">Not today</button>`
+    ${s.h ? `${late ? `<button class="link" data-action="later" data-id="${s.key}">Later today</button>` : `<button class="link" data-action="open-time" data-what="habit" data-id="${s.key}">Change time</button>`}<button class="link" data-action="skip" data-id="${s.key}">Not today (${passes} left)</button>`
     : s.study.taskId ? `<button class="link" data-action="open-study" data-id="${s.study.taskId}" data-len="${s.study.len}">Log a different time</button>` : ""}
   </div>`;
 }
@@ -243,7 +264,7 @@ function route(day, stops, now = null) {
     ...(lunch ? [stop(lunch.from, lunch.to, "small", timeText(lunch.from), text("Lunch", `Until ${M.fmtTime(lunch.to)}`))] : []),
     ...(noLunch ? [stop(home.from - 1, home.from, "small", timeText(home.from), text("Lunch", "", "No time to sit down. Bring food."))] : []),
     ...stops.map((s) => {
-      const habitSub = s.done ? (s.size === "F" ? "" : `${M.SIZES[s.size]} size`) : [dur(s.mins[s.size]), s.ride ? "on the way" : "", !live && s.moved ? `usually ${M.fmtTime(s.from)}` : ""].filter(Boolean).join(", ");
+      const habitSub = s.done ? (s.size === "F" ? "" : `${M.SIZES[s.size]} size`) : [s.h && M.isTiny(s.h) ? "" : dur(s.mins[s.size]), s.ride ? "on the way" : "", !live && s.moved ? `usually ${M.fmtTime(s.from)}` : ""].filter(Boolean).join(", ");
       const body = `<${live ? `button data-action="${s.done ? "view-proof" : "open-stop"}" data-id="${s.key}"` : "span"} class="grow"><span class="title">${esc(s.title)}</span>${habitSub ? `<span class="sub">${habitSub}</span>` : ""}${!s.done && s.noFit ? `<span class="sub warn">No free time. Pick a smaller size or skip it.</span>` : !s.done && s.clash ? `<span class="sub warn">Clashes with ${esc(s.clash)}</span>` : ""}</${live ? "button" : "span"}>`;
       return { todo: !s.done, ...stop(s.at, s.to, `stop ${s.done ? "done" : ""}`, s.noFit ? `<span class="time">None</span>` : s.h ? timeBtn(s.at, "habit", s.key, day) : timeText(s.at), body, s.done ? rider(s.area) : `<span class="tile">${icon(s.area)}</span>`) };
     }),
@@ -271,17 +292,16 @@ function fullNote(d) {
 }
 
 function endOfDay(day, key, now) {
-  const entry = M.entryFor(day), line = lineFor(day);
-  return `<div class="folds">${fold("review", "Evening review", entry.mood ? MOODS[entry.mood - 1] : "", `
+  const entry = M.entryFor(day);
+  return fold("review", "Evening review", entry.mood ? MOODS[entry.mood - 1] : "", `
     <form data-form="reflect" data-date="${key}">
       <div class="days moods">${MOODS.map((m, i) => `<label><input type="radio" name="mood" value="${i + 1}" ${entry.mood === i + 1 ? "checked" : ""}><span>${m}</span></label>`).join("")}</div>
       <label>What went well<textarea name="wentWell" rows="2">${esc(entry.wentWell)}</textarea></label>
       <label>What to do better tomorrow<textarea name="doBetter" rows="2">${esc(entry.doBetter)}</textarea></label>
       <button class="btn">Save review</button>
-    </form>`, now >= 1140)}</div>
-  <figure class="quote"><blockquote>${esc(line.text)}</blockquote><figcaption>${AUTHOR}, ${line.source}</figcaption>
-    ${entry.committedAt ? `<p class="muted">You committed to today at ${M.fmtTime(M.nowMin(new Date(entry.committedAt)))}.</p>` : `<button class="link" data-action="commit-day">Commit to today</button>`}</figure>`;
+    </form>`, now >= 1140);
 }
+const quote = (day) => { const l = lineFor(day); return `<figure class="quote"><blockquote>${esc(l.text)}</blockquote><figcaption>${AUTHOR}, ${l.source}</figcaption></figure>`; };
 
 /** A section that stays folded until it is needed. */
 function fold(id, title, note, body, open = false) {
@@ -293,7 +313,7 @@ function comingUp() {
   const list = [
     ...M.openTasks().map((t) => ({ date: t.due, at: t.dueTime, title: t.title, sub: kindLine(t), tile: kindTile(t), school: true })),
     ...D().plans.filter((p) => daysUntil(p.date) >= 0).map((p) => ({ date: p.date, at: p.allDay ? "" : p.start, title: p.title, sub: planTime(p), tile: planTile })),
-  ].filter((x) => daysUntil(x.date) <= 7).sort((a, b) => (a.date + a.at).localeCompare(b.date + b.at)).slice(0, 4);
+  ].filter((x) => daysUntil(x.date) <= 7).sort((a, b) => (a.date + a.at).localeCompare(b.date + b.at)).slice(0, 3);
   if (!list.length) return "";
   return `<section><h2>Coming up</h2>${list.map((t) => `
     <button class="row" data-action="open-date" data-date="${t.date}">${t.tile}<span class="grow"><span class="title">${esc(t.title)}</span><span class="sub">${t.sub}</span></span><span class="when ${t.school && daysUntil(t.date) <= 1 ? "warn" : ""}">${untilText(daysUntil(t.date))}</span></button>`).join("")}</section>`;
@@ -439,7 +459,7 @@ function viewPlan() {
         <form data-form="override">
           <label class="inline"><input type="checkbox" name="noClass" ${o.noClass ? "checked" : ""}> No classes (holiday, suspended)</label>
           <label>Mode for this day<select name="profileId"><option value="">Same as usual</option>${D().profiles.map((p) => `<option value="${p.id}" ${o.profileId === p.id ? "selected" : ""}>${esc(p.name)}</option>`).join("")}</select></label>
-          <p class="lab">Skip these habits</p>
+          <p class="lab">Not on this day (${M.passesLeft()} ${M.passesLeft() === 1 ? "pass" : "passes"} left)</p>
           <div class="checks">${candidates.map((h) => `<label><input type="checkbox" name="skip" value="${h.id}" ${(o.skip || []).includes(h.id) ? "checked" : ""}> ${esc(h.title)}</label>`).join("")}</div>
           <button class="btn">Save this day</button>
         </form>`)}
@@ -487,8 +507,7 @@ function viewHabits() {
         <div class="row ${h.active ? "" : "paused"}">
           <button class="grow" data-action="edit-habit" data-id="${h.id}">
             <span class="title">${esc(h.title)}</span>
-            <span class="sub">${M.cadenceLabel(h.cadence)}, ${M.timeLabel(h.time)}</span>
-            <span class="sub">${dur(h.sizes.F.min)}, ${dur(h.sizes.S.min)} or ${dur(h.sizes.M.min)}</span>
+            <span class="sub">${M.cadenceLabel(h.cadence)}, ${h.count ? `${h.count.goal} ${esc(h.count.unit)}` : `${M.whenLabel(h)}, ${dur(h.sizes.F.min)}`}${M.checkOf(h) ? ` <span class="badge">Strict</span>` : ""}</span>
             ${c.due ? `${strip(c.list)}<span class="sub">${c.done} of ${c.due} in the last 30 days</span>` : ""}
           </button>
           <label class="switch"><input type="checkbox" data-action="toggle-active" data-id="${h.id}" aria-label="${esc(h.title)} on" ${h.active ? "checked" : ""}><span></span></label>
@@ -507,12 +526,12 @@ function viewJeep() {
   <section class="top-scene garage ${phaseOf(now)}">${road(now, stops.filter((s) => s.done).map((s) => ({ area: s.area })), stops.length, null)}
     <header><div><h1>${good} good ${good === 1 ? "day" : "days"}</h1><p>${next ? `${next.name} in ${next.days - good} more` : "Every part is yours"}</p></div><button class="gear" data-action="goto" data-view="more" aria-label="Settings">${icon("gear")}</button></header></section>
   ${next ? `<div class="toNext"><span class="meter"><i style="width:${((good - from) / (next.days - from)) * 100}%"></i></span></div>` : ""}
-  <p class="muted lead">A good day is 70% of your habits, at any size. Missed days never take a part away.</p>
+  <p class="muted lead">A good day is 70% of your habits, with at least one at Short or Full${D().habits.some((h) => M.checkOf(h)) ? " that is strict" : ""}. Only Minimums means you kept going: no part, but nothing lost.</p>
   ${newPart()}
-  <section><h2>Parts</h2><div class="parts">${PARTS.map((p, i) => `<figure class="${i < n ? "" : p.days <= good ? "ready" : "locked"}">${partArt(i, set.jeep)}<figcaption><b>${p.name}</b><span>${p.days <= good ? (i < n ? "On your jeep" : "Ready to put on") : `${p.days} good days`}</span></figcaption></figure>`).join("")}</div></section>
+  <section><h2>Parts</h2><div class="parts">${PARTS.map((p, i) => `<figure class="${i < n ? "" : p.days <= good ? "ready" : "locked"}">${partArt(i, set.jeep)}<figcaption><b>${p.name}</b><span>${p.days <= good ? (i < n ? "On your jeep" : "Ready to put on") : `${p.days} good ${p.days === 1 ? "day" : "days"}`}</span></figcaption></figure>`).join("")}</div></section>
   <div class="cols">
   <section><h2>This week's passengers</h2>
-    <div class="weekriders">${week.map((d) => { const k = M.dayKey(d), r = k <= today ? M.dayRecord(d) : null; return `<div class="${k === today ? "on" : ""}"><span class="pile">${r ? r.areas.map((a, i) => rider(a, i)).join("") : ""}</span><b>${M.DAY_NAMES[d.getDay()]}</b><small>${r ? `${r.done}/${r.due}` : ""}</small></div>`; }).join("")}</div>
+    <div class="weekriders">${week.map((d) => { const k = M.dayKey(d), r = k <= today ? M.dayRecord(d) : null; return `<div class="${k === today ? "on" : ""}"><span class="pile">${r ? r.areas.map((a, i) => rider(a, i)).join("") : ""}</span><b>${M.DAY_NAMES[d.getDay()]}</b><small>${r ? `${r.done}/${r.due}` : ""}</small>${r && r.done ? `<small class="${M.entryFor(d).good || (k === today && M.dayResult(d).good) ? "good" : ""}">${M.entryFor(d).good || (k === today && M.dayResult(d).good) ? "Good" : "Going"}</small>` : ""}</div>`; }).join("")}</div>
     <h2>Balance</h2>${scores.map(({ k, a, s }) => `<div class="bar">${rider(k)}<span>${a.label}</span><span class="meter"><i style="width:${Math.round(s * 100)}%"></i></span><b>${Math.round(s * 100)}%</b></div>`).join("")}
   </section>
   <section><h2>Make it yours</h2>
@@ -537,6 +556,8 @@ function viewMore() {
     <p class="muted">Classes never move. On a full day, habits change time first, then day, then size.</p>
     <label class="inline"><input type="checkbox" name="fullDays" ${set.fullDays === false ? "" : "checked"}> Adjust habits on full days</label>
     <div class="pair">${num("freeMin", "Keep this much free time a day (min)", 240)}</div>
+    <h2>Passes</h2>
+    <p class="muted">Not today uses one. You have ${M.passesLeft()} of ${M.PASSES}.${M.passIn() ? ` The next one comes back after ${M.passIn()} more good ${M.passIn() === 1 ? "day" : "days"}.` : ""} One comes back after every ${M.PASS_DAYS} good days, in total, not in a row.</p>
     <h2>Sleep and day end</h2>
     <div class="pair"><label>Sleep goal (hours)<input type="number" name="sleepHours" min="4" max="12" step="0.25" value="${set.sleepGoal / 60}"></label><label>My day ends at<input type="time" name="dayEnd" value="${set.dayEnd}"></label></div>
     <p class="muted">Anything you finish before this time still counts for the day before, which helps after a late shift.</p>
@@ -575,6 +596,14 @@ const VIEWS = { today: viewToday, plan: viewPlan, study: viewStudy, habits: view
 
 function render() {
   M.snapshotToday();
+  const fresh = !D().settings.setup;
+  $("#tabs").hidden = fresh;
+  document.body.classList.toggle("in-setup", fresh);
+  if (fresh) {
+    $("#main").dataset.view = "setup";
+    $("#main").innerHTML = viewSetup({ road, route, stopsOf, install: !window.previewMode && Push.support() === "install" });
+    return;
+  }
   $("#main").innerHTML = VIEWS[ui.view]();
   $("#main").dataset.view = ui.view;
   document.querySelectorAll("nav button").forEach((b) => { const on = b.dataset.view === ui.view; b.classList.toggle("on", on); on ? b.setAttribute("aria-current", "page") : b.removeAttribute("aria-current"); });
@@ -626,8 +655,9 @@ function openTime(what, id, dateKey) {
 async function finish(key) {
   const day = currentDay(), s = stopsOf(day).find((x) => x.key === key), k = M.dayKey(day);
   if (!s) return;
-  if (s.h && s.h.proof.type === "workout" && s.h.workout) return openWorkout(s.h.id); // every size is counted
-  if (s.h && s.size !== "M" && s.h.proof.type !== "none") return openProof(s.h.id);
+  const check = s.h && M.checkOf(s.h); // strict habits are checked at every size
+  if (check === "workout" && s.h.workout) return openWorkout(s.h.id);
+  if (check) return openProof(s.h.id);
   const before = JSON.stringify(D());
   if (s.h) {
     const late = M.statusOf(s.h, day, s.at) === "late";
@@ -649,6 +679,33 @@ async function boarded(area, undo) {
   toast(`${FOLK_NAMES[area]} is on board. ${g ? `${g}.` : ""}`, undo, rider(area));
 }
 
+// ---------- strict habits and counters ----------
+
+/** Areas where a camera can show that it really happened. */
+const canCheck = (area) => ["home", "body", "hygiene"].includes(area);
+
+function openStrict() {
+  const list = D().habits.filter((h) => h.active && !h.count && canCheck(h.area) && M.CHECKS[h.proof.type]);
+  openModal(`${sheetTop("Strict habits")}<p>The camera checks these every time, even at Minimum. One to three is plenty.</p>
+    <form data-form="strict">${list.map((h) => `<label class="row strict"><span class="grow"><span class="title">${esc(h.title)}</span><span class="sub">${M.CHECKS[h.proof.type]}</span></span><span class="switch"><input type="checkbox" name="strict" value="${h.id}" ${h.strict ? "checked" : ""}><span></span></span></label>`).join("") || `<p class="muted">None of your habits can be checked by a camera yet. You can turn Strict on inside a habit.</p>`}
+    <p class="muted">A good day then needs at least one of them at Short or Full.</p><button class="btn">Save</button></form>`);
+}
+
+/** Too soon for the next one: say when, and offer the forgotten ones twice a day. */
+function openForgot(h, wait) {
+  const day = currentDay(), used = ((D().days[M.dayKey(day)] || {}).forgot || {})[h.id] || 0, left = h.count.goal - M.countOf(h, day);
+  openModal(`${sheetTop(esc(h.title))}<p>You can add the next one in <b>${wait} min</b>. The gap keeps the count real.</p>
+    ${used < 2 ? `<p>Forgot to add some earlier? You can do this ${2 - used === 2 ? "twice" : "once more"} today.</p><div class="pair"><button class="btn small ghost" data-action="count-forgot" data-id="${h.id}" data-n="1">Add 1</button>${left > 1 ? `<button class="btn small ghost" data-action="count-forgot" data-id="${h.id}" data-n="2">Add 2</button>` : ""}</div>` : `<p class="muted">You've already added forgotten ones twice today.</p>`}`);
+}
+async function addGlass(h, n) {
+  const day = currentDay(), before = JSON.stringify(D()), had = M.isDone(h, day);
+  M.addCount(h, day, n);
+  const undo = () => { M.state.data = JSON.parse(before); }, c = M.countOf(h, day);
+  if (!had && M.isDone(h, day)) return boarded(h.area, undo);
+  await commit();
+  toast(c >= h.count.goal ? `All ${c} ${h.count.unit}. Done for today` : `${c} of ${h.count.goal} ${h.count.unit}`, undo, rider(h.area));
+}
+
 // ---------- workouts ----------
 
 /** "2 x 10 squats, 2 x 20 sec plank" */
@@ -658,10 +715,10 @@ function workText(w, size) {
   return Object.values(seen).map((x) => `${x.n > 1 ? `${x.n} x ` : ""}${x.reps}${R.MOVES[x.id].hold ? " sec" : ""} ${R.MOVES[x.id].name.toLowerCase()}`).join(", ");
 }
 /** Two check-ins in 7 days may skip the camera, for when it breaks or there is no space. */
-const passesLeft = () => { const from = M.dayKey(M.addDays(currentDay(), -6)); return Math.max(0, 2 - D().logs.filter((l) => l.pass && l.date >= from).length); };
+const cameraSkips = () => { const from = M.dayKey(M.addDays(currentDay(), -6)); return Math.max(0, 2 - D().logs.filter((l) => l.pass && l.date >= from).length); };
 
 function openWorkout(habitId) {
-  const h = D().habits.find((x) => x.id === habitId), size = M.sizeFor(h, currentDay()), sets = R.setsFor(h.workout, size), left = passesLeft();
+  const h = D().habits.find((x) => x.id === habitId), size = M.sizeFor(h, currentDay()), sets = R.setsFor(h.workout, size), left = cameraSkips();
   const items = sets.filter((x) => x.set === 1);
   openModal(`${sheetTop(esc(h.title))}
     ${items.map((x) => `<div class="move"><b>${x.of > 1 ? `${x.of} x ` : ""}${R.amount(x)}</b><span><span class="title">${R.MOVES[x.id].name}${x.weight ? `, ${esc(x.weight)}` : ""}</span><span class="sub">${R.MOVES[x.id].place}</span></span></div>`).join("")}
@@ -696,22 +753,16 @@ function openProof(habitId) {
   const day = currentDay();
   const plan = M.dueList(day).find((x) => x.h.id === h.id);
   const at = M.plannedMinutes(h, day);
-  const needsPhoto = ["photo", "selfie", "screenshot"].includes(h.proof.type);
-  ui.proof = { habitId, analysed: null, live: needsPhoto && h.proof.type !== "screenshot" };
+  const left = cameraSkips();
+  ui.proof = { habitId, analysed: null, live: true };
   openModal(`
     ${sheetTop(esc(h.title))}
-    <p class="muted">${M.fmtTime(at)}${plan && plan.moved ? `, moved from ${M.fmtTime(plan.from)}${plan.why ? ` because of ${esc(plan.why)}` : ""}` : ""}. Proof: ${M.PROOF_TYPES[h.proof.type].toLowerCase()}.</p>
+    <p class="muted">${M.fmtTime(at)}${plan && plan.moved ? `, moved from ${M.fmtTime(plan.from)}${plan.why ? ` because of ${esc(plan.why)}` : ""}` : ""}. Take it now, with the live camera.</p>
     <form data-form="proof">
-      ${needsPhoto ? `
-        ${ui.proof.live ? `<button type="button" class="drop" data-action="live-photo"><span id="proof-preview">Open camera</span></button>` : `<label class="drop">
-          <input type="file" accept="image/*" data-action="proof-file" hidden>
-          <span id="proof-preview">Choose screenshot</span>
-        </label>`}
-        <ul id="proof-checks" class="checks-list"></ul>` : ""}
-      ${h.proof.type === "link" ? `<input name="link" type="url" placeholder="https://..." required>` : ""}
-      ${h.proof.prompt && h.proof.type !== "none" ? `<label>${esc(h.proof.prompt)}<textarea name="answer" rows="3" ${h.proof.type === "text" || h.proof.type === "link" ? "required minlength='2'" : ""}></textarea></label>` : ""}
-      <button class="btn main" id="proof-save" ${needsPhoto ? "disabled" : ""}>${h.proof.type === "none" ? "Mark done" : "Save proof"}</button>
-      <button type="button" class="link wide" data-action="just-min" data-id="${h.id}">No time? Do the ${dur(h.sizes.M.min)} minimum, no proof needed</button>
+      <button type="button" class="drop" data-action="live-photo"><span id="proof-preview">Open camera</span></button>
+      <ul id="proof-checks" class="checks-list"></ul>
+      <button class="btn main" id="proof-save" disabled>Save proof</button>
+      ${left ? `<button type="button" class="link wide" data-action="skip-camera" data-id="${h.id}">Camera not working? Finish without it (${left} left this week)</button>` : ""}
     </form>`);
 }
 
@@ -905,35 +956,44 @@ function openPaste() {
 
 function openEditor(habitId) {
   const h = habitId ? D().habits.find((x) => x.id === habitId) : null;
-  const v = h || { sizes: { F: { what: "", min: 20 }, S: { what: "", min: 10 }, M: { what: "", min: 2 } }, title: "", label: "", note: "", area: "mind", cadence: { type: "daily" }, time: { mode: "wake", minutes: 60 }, profiles: [], graceMin: 30, followUpMin: 0, proof: { type: "none", prompt: "", challenge: false, aiCheck: false }, active: true };
-  const c = v.cadence;
-  const t = v.time;
-  const order = [1, 2, 3, 4, 5, 6, 0];
+  const v = h || { ...M.fromIdea({ title: "", area: "mind", when: "morning", min: 15 }) };
+  const c = v.cadence, t = v.time, order = [1, 2, 3, 4, 5, 6, 0], n = v.count || { goal: 8, unit: "glasses", gap: 30 };
+  const check = M.CHECKS[v.proof.type] ? v.proof.type : v.area === "body" ? "workout" : "photo";
   openModal(`
-    <header class="sheet-top"><h2>${h ? "Edit habit" : "New habit"}</h2><button class="x" data-action="close">Close</button></header>
+    ${sheetTop(h ? "Edit habit" : "New habit")}
     <form data-form="habit" data-id="${h ? h.id : ""}" class="editor">
-      <label>Name<input name="title" value="${esc(v.title)}" required></label>
-      <fieldset><legend>Three sizes</legend>
-        <p class="muted">All three count. Make the minimum so small you could do it on your worst day.</p>
-        ${Object.entries(M.SIZES).map(([k, l]) => `<div class="sizerow"><b>${l}</b><label>Minutes<input type="number" name="min${k}" min="1" max="600" value="${v.sizes[k].min}" required></label><label>What it looks like<input name="what${k}" value="${esc(v.sizes[k].what)}" placeholder="${{ F: "e.g. Full workout", S: "e.g. Brisk walk", M: "e.g. Ten squats" }[k]}"></label></div>`).join("")}
-      </fieldset>
-      <label>Alarm label<input name="label" value="${esc(v.label || "")}" placeholder="e.g. READ (used for the Clock alarm)"></label>
-      <label>Note<input name="note" value="${esc(v.note)}" placeholder="Optional"></label>
-      <label>Area<select name="area">${Object.entries(M.AREAS).map(([k, a]) => `<option value="${k}" ${v.area === k ? "selected" : ""}>${a.label}</option>`).join("")}</select></label>
-
-      <fieldset><legend>How often</legend>
-        <select name="cadenceType" data-action="cadence-type">
+      <label>Name<input name="title" value="${esc(v.title)}" required maxlength="80"></label>
+      <div class="pair"><label>Area<select name="area">${Object.entries(M.AREAS).map(([k, a]) => `<option value="${k}" ${v.area === k ? "selected" : ""}>${a.label}</option>`).join("")}</select></label>
+      <label>Type<select name="kind"><option value="once" ${v.count ? "" : "selected"}>Do it once</option><option value="count" ${v.count ? "selected" : ""}>Count all day</option></select></label></div>
+      <label>How often<select name="cadenceType" data-action="cadence-type">
           <option value="daily" ${c.type === "daily" ? "selected" : ""}>Every day</option>
           <option value="days" ${c.type === "days" ? "selected" : ""}>Specific days</option>
           <option value="weekly" ${c.type === "weekly" ? "selected" : ""}>X times a week</option>
-        </select>
+        </select></label>
         <div class="days" data-show="days" ${c.type === "days" ? "" : "hidden"}>
           ${order.map((d) => `<label><input type="checkbox" name="days" value="${d}" ${(c.days || []).includes(d) ? "checked" : ""}><span>${M.DAY_NAMES[d]}</span></label>`).join("")}
         </div>
         <label data-show="weekly" ${c.type === "weekly" ? "" : "hidden"}>Times per week<input type="number" name="times" min="1" max="7" value="${c.times || 3}"></label>
-      </fieldset>
 
-      <fieldset><legend>When</legend>
+      <div data-kind="count" ${v.count ? "" : "hidden"}><div class="pair"><label>Goal<input type="number" name="goal" min="2" max="40" value="${n.goal}" inputmode="numeric"></label><label>Of what<input name="unit" maxlength="20" value="${v.count ? esc(n.unit) : ""}" placeholder="glasses"></label><label>Minutes between<input type="number" name="gap" min="0" max="240" step="5" value="${n.gap}" inputmode="numeric"></label></div>
+        <p class="muted">Half the goal is Minimum, three quarters is Short, all of it is Full.</p></div>
+      <div data-kind="once" ${v.count ? "hidden" : ""}>
+        <div class="pair"><label>When<select name="when">${h ? `<option value="">${M.whenLabel(v)}</option>` : ""}${Object.entries(M.WHENS).filter(([, l]) => !h || l !== M.whenLabel(v)).map(([k, l]) => `<option value="${k}" ${!h && k === "morning" ? "selected" : ""}>${l}</option>`).join("")}<option value="exact">Exact time</option></select></label>
+        <label>Minutes<input type="number" name="minF" min="1" max="600" value="${v.sizes.F.min}" required inputmode="numeric"></label></div>
+        <label data-exact hidden>Time<input type="time" name="exactAt" value="${t.at || "08:00"}"></label>
+        <p class="muted" data-tiny ${v.sizes.F.min <= 5 ? "" : "hidden"}>5 minutes or less is just one tap, without sizes.</p>
+        <div data-strict-box ${canCheck(v.area) ? "" : "hidden"}><label class="row strict"><span class="grow"><span class="title">Strict</span><span class="sub">The camera checks it every time</span></span><span class="switch"><input type="checkbox" name="strict" ${v.strict ? "checked" : ""}><span></span></span></label>
+          <div data-strict-how ${v.strict ? "" : "hidden"}><label>How<select name="proofType">${Object.entries(M.CHECKS).map(([k, l]) => `<option value="${k}" ${check === k ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+          <div data-workout ${check === "workout" ? "" : "hidden"}>${workoutEditor(v.workout || R.STARTER)}</div>
+          <label class="inline" data-photo ${check === "workout" ? "hidden" : ""}><input type="checkbox" name="challenge" ${v.proof.challenge ? "checked" : ""}> Ask me to hold up fingers in the photo</label></div></div>
+        <p class="muted" data-nocheck ${canCheck(v.area) ? "hidden" : ""}>A camera can't prove this kind of habit, so it's one tap.</p>
+      </div>
+      <details class="more"><summary class="link">More options</summary>
+        <div data-kind="once" ${v.count ? "hidden" : ""}>
+        <fieldset><legend>Sizes</legend><p class="muted">Make the minimum so small you could do it on your worst day.</p>
+          <label>Full looks like<input name="whatF" value="${esc(v.sizes.F.what)}" placeholder="Optional"></label>
+          ${["S", "M"].map((k) => `<div class="sizerow"><b>${M.SIZES[k]}</b><label>Minutes<input type="number" name="min${k}" min="1" max="600" value="${v.sizes[k].min}"></label><label>What it looks like<input name="what${k}" value="${esc(v.sizes[k].what)}" placeholder="${k === "S" ? "e.g. Brisk walk" : "e.g. Ten squats"}"></label></div>`).join("")}</fieldset>
+        <fieldset><legend>Exact timing</legend>
         <select name="timeMode" data-action="time-mode">
           <option value="wake" ${t.mode === "wake" ? "selected" : ""}>Minutes after waking</option>
           <option value="sleep" ${t.mode === "sleep" ? "selected" : ""}>Minutes before sleep</option>
@@ -964,19 +1024,31 @@ function openEditor(habitId) {
         <div class="checks"><small class="muted">Only in these modes (none ticked = all)</small>
           ${D().profiles.map((p) => `<label><input type="checkbox" name="profiles" value="${p.id}" ${v.profiles.includes(p.id) ? "checked" : ""}> ${esc(p.name)}</label>`).join("")}
         </div>
-      </fieldset>
-
-      <fieldset><legend>Proof</legend>
-        <select name="proofType">${Object.entries(M.PROOF_TYPES).map(([k, l]) => `<option value="${k}" ${v.proof.type === k ? "selected" : ""}>${l}</option>`).join("")}</select>
-        <div data-workout ${v.proof.type === "workout" ? "" : "hidden"}>${workoutEditor(v.workout || R.STARTER)}</div>
-        <div data-photo ${["photo", "selfie"].includes(v.proof.type) ? "" : "hidden"}><label class="inline"><input type="checkbox" name="challenge" ${v.proof.challenge ? "checked" : ""}> Ask me to hold up fingers in the photo</label></div>
-        <label data-prompt ${["none", "workout"].includes(v.proof.type) ? "hidden" : ""}>Question to answer<input name="prompt" value="${esc(v.proof.prompt)}" placeholder="Optional"></label>
-      </fieldset>
-
-      <label class="inline"><input type="checkbox" name="active" ${v.active ? "checked" : ""}> Active</label>
-      <button class="btn">${h ? "Save" : "Add habit"}</button>
-      ${h ? `<button type="button" class="btn ghost danger" data-action="delete-habit" data-id="${h.id}">Delete habit</button>` : ""}
+      </fieldset></div>
+        <div class="pair"><label>Alarm label<input name="label" value="${esc(v.label || "")}" placeholder="e.g. READ"></label><label>Note<input name="note" value="${esc(v.note)}" placeholder="Optional"></label></div>
+        <label class="inline"><input type="checkbox" name="active" ${v.active ? "checked" : ""}> Active</label>
+        ${h ? `<button type="button" class="link danger" data-action="delete-habit" data-id="${h.id}">Delete habit</button>` : ""}
+      </details>
+      <button class="btn main">${h ? "Save" : "Add habit"}</button>
     </form>`);
+}
+
+/** Show only what fits the choices made so far. */
+function syncHabit(f, el) {
+  const count = f.kind.value === "count", ok = canCheck(f.area.value), show = (q, on) => f.querySelectorAll(q).forEach((x) => (x.hidden = !on));
+  show('[data-kind="count"]', count); show('[data-kind="once"]', !count);
+  show("[data-exact]", f.when.value === "exact");
+  show("[data-tiny]", Number(f.minF.value) <= 5);
+  show("[data-strict-box]", ok); show("[data-nocheck]", !ok);
+  show("[data-strict-how]", f.strict.checked);
+  if (el.name === "area" && !f.strict.checked) f.proofType.value = f.area.value === "body" ? "workout" : f.area.value === "hygiene" ? "selfie" : "photo";
+  show("[data-workout]", f.proofType.value === "workout"); show("[data-photo]", f.proofType.value !== "workout");
+  show('[data-show="days"]', f.cadenceType.value === "days"); show('[data-show="weekly"]', f.cadenceType.value === "weekly");
+  if (["minS", "minM"].includes(el.name)) f.dataset.sized = "1";
+  if (el.name === "minF" && !f.dataset.sized) { // the smaller sizes follow until they are set by hand
+    const d = M.defaultSizes({ durationMin: Math.max(1, Number(f.minF.value) || 1) });
+    f.minS.value = d.S.min; f.minM.value = d.M.min;
+  }
 }
 
 const moveRow = (x) => `<div class="moverow">
@@ -999,6 +1071,7 @@ function readHabitForm(form) {
   const type = fd.get("cadenceType");
   const cadence = type === "days" ? { type, days: fd.getAll("days").map(Number) } : type === "weekly" ? { type, times: Math.max(1, Math.min(7, Number(fd.get("times")) || 1)) } : { type: "daily" };
   const mode = fd.get("timeMode");
+  const num = (k, lo, hi) => Math.max(lo, Math.min(hi, Math.round(Number(fd.get(k))) || lo)), when = fd.get("when"), strict = fd.get("strict") === "on" && canCheck(fd.get("area")), once = fd.get("kind") !== "count";
   return {
     title: fd.get("title").trim(),
     label: fd.get("label").trim().toUpperCase(),
@@ -1015,13 +1088,27 @@ function readHabitForm(form) {
     profiles: fd.getAll("profiles"),
     graceMin: Number(fd.get("graceMin")) || 0,
     followUpMin: Number(fd.get("followUpMin")) || 0,
-    proof: { type: fd.get("proofType"), prompt: fd.get("prompt").trim(), challenge: fd.get("challenge") === "on", aiCheck: false },
+    strict: strict && once,
+    proof: { type: fd.get("proofType"), prompt: "", challenge: fd.get("challenge") === "on", aiCheck: false },
     ...(fd.get("proofType") === "workout" ? { workout: readWorkout(fd) } : {}),
+    count: once ? null : { goal: num("goal", 2, 40), unit: fd.get("unit").trim() || "times", gap: num("gap", 0, 240) },
     active: fd.get("active") === "on",
+    // the simple choice wins over the exact fields under More options
+    ...(M.WHENS[when] ? { ...M.timing(when), dayTimes: {}, ...(when === "ride" || when === "bed" ? {} : { place: fd.get("place") === "commute" ? "anywhere" : fd.get("place") }) } : when === "exact" ? { time: { mode: "fixed", at: fd.get("exactAt") }, auto: false, dayTimes: {} } : {}),
   };
 }
 
 // ======================= EVENTS =======================
+
+async function setupStep(result) {
+  if (!result) return;
+  await M.save();
+  if (result === "done") { ui.view = "today"; await commit(); toast("Your jeep is ready. Start with the first stop."); }
+  else render();
+  if (result !== true) window.scrollTo(0, 0);
+}
+document.addEventListener("click", (e) => { const b = e.target.closest("button[data-setup]"); if (b) setupStep(setupClick(b)); });
+document.addEventListener("submit", (e) => { if (e.target.dataset.setupForm) { e.preventDefault(); setupStep(setupSubmit(e.target)); } });
 
 document.addEventListener("click", async (e) => {
   const el = e.target.closest("[data-action]");
@@ -1030,12 +1117,6 @@ document.addEventListener("click", async (e) => {
   switch (el.dataset.action) {
     case "goto": ui.view = el.dataset.view; ui.planDate = ui.board = null; render(); window.scrollTo(0, 0); break;
     case "close": closeModal(); break;
-    case "commit-day": {
-      const day = currentDay();
-      D().days[M.dayKey(day)] = { ...M.entryFor(day), committedAt: Date.now() };
-      await commit();
-      break;
-    }
     case "push-on": case "push-off": case "push-test": {
       const [job, done] = { "push-on": [Push.turnOn, "Reminders are on"], "push-off": [Push.turnOff, "Reminders are off"], "push-test": [Push.test, "Test sent"] }[el.dataset.action];
       el.disabled = true;
@@ -1058,7 +1139,7 @@ document.addEventListener("click", async (e) => {
     case "start-workout": await startWorkout(id); break;
     case "skip-camera": {
       const h = D().habits.find((x) => x.id === id);
-      if (passesLeft()) await saveWorkout(h, M.sizeFor(h, currentDay()), { pass: true });
+      if (cameraSkips()) await saveWorkout(h, M.sizeFor(h, currentDay()), { pass: true });
       break;
     }
     case "live-photo": await livePhoto(); break;
@@ -1080,19 +1161,27 @@ document.addEventListener("click", async (e) => {
       await finish(id);
       break;
     }
-    case "hard": {
-      const day = currentDay(), on = !(M.overrideFor(day) || {}).hard;
-      setDay(day, { hard: on, size: {} });
-      ui.size = {};
-      await commit();
-      toast(on ? "Everything left is now at its minimum" : "Back to your normal sizes");
-      break;
-    }
     case "skip": {
-      const day = currentDay();
-      await withUndo("Skipped for today", () => setDay(day, { skip: [...((M.overrideFor(day) || {}).skip || []), id] }));
+      const day = currentDay(), h = D().habits.find((x) => x.id === id);
+      if (!M.passesLeft()) return toast(`No passes left. One comes back in ${M.passIn()} good ${M.passIn() === 1 ? "day" : "days"}. The smallest size still counts.`);
+      await withUndo(`Pass used. ${M.passesLeft() - 1} left`, () => M.usePass(h, day));
       break;
     }
+    case "count-add": {
+      const day = currentDay(), h = D().habits.find((x) => x.id === id), wait = M.waitFor(h, day);
+      if (wait) { openForgot(h, wait); break; }
+      await addGlass(h, 1);
+      break;
+    }
+    case "count-forgot": {
+      const day = currentDay(), h = D().habits.find((x) => x.id === id), e = (D().days[M.dayKey(day)] ||= { date: M.dayKey(day) });
+      closeModal();
+      (e.forgot ||= {})[id] = (e.forgot[id] || 0) + 1;
+      await addGlass(h, Number(el.dataset.n));
+      break;
+    }
+    case "ask-strict": openStrict(); break;
+    case "backup-later": D().settings.askedBackup = Date.now(); await commit(); break;
     case "later": {
       const day = currentDay(), h = D().habits.find((x) => x.id === id), at = M.nextFree(h, day, M.nowOf());
       if (at === null) return toast("No free time left today. Try the minimum now.");
@@ -1228,7 +1317,7 @@ document.addEventListener("click", async (e) => {
       });
       break;
     case "plan-step": ui.planDate = M.dayKey(M.addDays(M.fromKey(planKey()), Number(el.dataset.delta))); render(); break;
-    case "clear-override": await withUndo("Back to the normal week", () => { delete D().overrides[planKey()]; }); break;
+    case "clear-override": await withUndo("Back to the normal week", () => { const d = M.fromKey(planKey()); if (planKey() >= M.dayKey(currentDay())) for (const x of [...(D().overrides[planKey()].skip || [])]) { const h = D().habits.find((y) => y.id === x); if (h) M.returnPass(h, d); } delete D().overrides[planKey()]; }); break;
     case "copy-alarms": {
       const list = M.alarmsFor(M.fromKey(planKey())).map((a) => `${M.fmtTime(M.toMin(a.time))}  ${a.label}`).join("\n");
       try { await navigator.clipboard.writeText(list); toast("Alarm list copied"); } catch (_) { toast("Copy not allowed here"); }
@@ -1237,7 +1326,11 @@ document.addEventListener("click", async (e) => {
     case "download-alarms":
       download(`alarms-${planKey()}.json`, { date: planKey(), alarms: M.alarmsFor(M.fromKey(planKey())) });
       break;
-    case "export": download(`steady-backup-${M.dayKey(new Date())}.json`, D()); break;
+    case "export":
+      D().settings.exportedAt = Date.now();
+      await commit();
+      download(`steady-backup-${M.dayKey(new Date())}.json`, D());
+      break;
     case "clean-photos": {
       const cutoff = Date.now() - 30 * 86400000;
       let n = 0;
@@ -1247,12 +1340,13 @@ document.addEventListener("click", async (e) => {
       break;
     }
     case "reset":
-      await withUndo("Back to the starter routine", () => { M.state.data = M.normalize(M.starterState()); });
+      await withUndo("Starting over. Undo brings everything back", () => { M.state.data = M.normalize(M.newState()); });
       break;
   }
 });
 
 document.addEventListener("input", (e) => {
+  if (e.target.form && e.target.form.dataset.form === "habit" && ["minF", "minS", "minM"].includes(e.target.name)) syncHabit(e.target.form, e.target);
   if (["hours", "dueTime", "end"].includes(e.target.name)) e.target.dataset.typed = "1";
 });
 
@@ -1267,11 +1361,8 @@ document.addEventListener("change", async (e) => {
   const el = e.target;
   if (el.form && el.form.dataset.form === "task") return syncTask(el.form);
   if (el.name === "wId") el.closest(".moverow").querySelector("[data-unit]").textContent = R.MOVES[el.value].hold ? "Seconds" : "Reps";
-  if (el.name === "proofType") {
-    el.form.querySelector("[data-workout]").hidden = el.value !== "workout";
-    el.form.querySelector("[data-photo]").hidden = !["photo", "selfie"].includes(el.value);
-    el.form.querySelector("[data-prompt]").hidden = ["none", "workout"].includes(el.value);
-  }
+  if (el.form && el.form.dataset.form === "habit") syncHabit(el.form, el);
+  if (el.dataset.pick || el.dataset.strict) { if (setupChange(el)) render(); M.save(); return; }
   if (el.form && el.form.dataset.form === "block") {
     const f = el.form, one = f.scope && f.scope.value === "day";
     f.querySelectorAll("[data-weekly]").forEach((x) => (x.hidden = one));
@@ -1350,7 +1441,8 @@ document.addEventListener("submit", async (e) => {
       else D().habits.push({ id: M.uid(), createdAt: Date.now(), ...data });
       closeModal();
       await commit();
-      toast(id ? "Habit saved" : "Habit added");
+      const strict = D().habits.filter((h) => h.active && M.checkOf(h)).length;
+      toast(data.strict && strict > 3 ? `Saved. ${strict} strict habits means the camera up to ${strict} times a day` : id ? "Habit saved" : "Habit added");
       break;
     }
     case "profile": {
@@ -1469,10 +1561,24 @@ document.addEventListener("submit", async (e) => {
       break;
     }
     case "override": {
-      const key = planKey(), o = { ...D().overrides[key], profileId: fd.get("profileId") || null, skip: fd.getAll("skip"), noClass: fd.get("noClass") === "on" };
-      D().overrides[key] = o;
+      const key = planKey(), d = M.fromKey(key), had = (D().overrides[key] || {}).skip || [], want = fd.getAll("skip"), add = want.filter((x) => !had.includes(x)), back = had.filter((x) => !want.includes(x));
+      if (key < M.dayKey(currentDay()) && (add.length || back.length)) return toast("That day is already over");
+      const find = (id) => D().habits.find((h) => h.id === id);
+      if (add.length > Math.min(M.PASSES, M.passesLeft() + back.length)) return toast(`You have ${M.passesLeft()} ${M.passesLeft() === 1 ? "pass" : "passes"} left`);
+      D().overrides[key] = { ...D().overrides[key], profileId: fd.get("profileId") || null, noClass: fd.get("noClass") === "on" };
+      back.forEach((x) => (find(x) ? M.returnPass(find(x), d) : 0));
+      add.forEach((x) => M.usePass(find(x), d));
       await commit();
       toast("Day saved");
+      break;
+    }
+    case "strict": {
+      const on = fd.getAll("strict");
+      for (const h of D().habits) if (!h.count && canCheck(h.area) && M.CHECKS[h.proof.type]) h.strict = on.includes(h.id);
+      D().settings.askStrict = false;
+      closeModal();
+      await commit();
+      toast(on.length ? `${on.length} strict ${on.length === 1 ? "habit" : "habits"}. The rest is one tap` : "No strict habits. Everything is one tap");
       break;
     }
   }
@@ -1500,7 +1606,7 @@ function download(name, obj) {
 // refresh statuses every minute while open
 // Skipped while a sheet is open or a review is half written, so nothing typed is lost.
 function followClock() {
-  if (document.hidden || $("#modal").open || ui.view !== "today") return;
+  if (document.hidden || $("#modal").open || ui.view !== "today" || !D().settings.setup) return;
   const review = $('form[data-form="reflect"]');
   const typing = review && [...review.querySelectorAll("textarea")].some((t) => t === document.activeElement || t.value !== t.defaultValue);
   const picked = review && [...review.querySelectorAll("input")].some((r) => r.checked !== r.defaultChecked);

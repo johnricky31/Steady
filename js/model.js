@@ -90,6 +90,50 @@ function habit(title, area, opts = {}) {
   };
 }
 
+/** A new user: no habits, no job, nothing already late. Setup fills this in. */
+export function newState() {
+  const normal = { id: uid(), name: "Normal week", wake: "07:00", sleep: "23:00" };
+  const exam = { id: uid(), name: "Exam week", wake: "07:00", sleep: "23:00", size: "S" };
+  const rest = { id: uid(), name: "Rest day", wake: "08:00", sleep: "23:00", size: "M" };
+  return { ...starterState(), profiles: [normal, exam, rest], habits: [], settings: { activeProfileId: normal.id, createdAt: Date.now(), setup: false } };
+}
+
+/** Rough times of day, so nobody has to think in minutes after waking. */
+export const WHENS = { morning: "Morning", afternoon: "Afternoon", evening: "Evening", bed: "Before bed", ride: "On the way" };
+export function timing(when, n = 0) {
+  if (when === "bed") return { time: { mode: "sleep", minutes: 20 + n * 10 }, best: "", place: "home", auto: true };
+  if (when === "ride") return { time: { mode: "wake", minutes: 60 }, best: "", place: "commute", auto: true };
+  return { time: { mode: "wake", minutes: { morning: 15, afternoon: 400, evening: 690 }[when] + n * 15 }, best: when, auto: true };
+}
+/** Ideas to pick from. Nothing here is added unless the user chooses it. check: what the camera can really prove. */
+export const IDEAS = [
+  { title: "Make the bed", area: "home", when: "morning", min: 5, tiny: "Pull up the blanket", check: "photo" },
+  { title: "Stretch", area: "body", when: "morning", min: 10, tiny: "One deep stretch" },
+  { title: "Exercise", area: "body", when: "afternoon", min: 30, tiny: "Ten squats", check: "workout", days: [1, 3, 5] },
+  { title: "Drink water", area: "nutrition", count: { goal: 8, unit: "glasses", gap: 30 } },
+  { title: "Take vitamins", area: "nutrition", when: "morning", min: 2 },
+  { title: "Eat breakfast", area: "nutrition", when: "morning", min: 15, tiny: "A banana counts" },
+  { title: "Shower and skincare", area: "hygiene", when: "morning", min: 20, tiny: "Wash your face" },
+  { title: "Brush and floss", area: "hygiene", when: "bed", min: 5 },
+  { title: "Read a book", area: "mind", when: "evening", min: 20, tiny: "Read one page" },
+  { title: "Review my notes", area: "mind", when: "evening", min: 25, tiny: "Recall one idea", days: [1, 2, 3, 4, 5] },
+  { title: "Pray or reflect", area: "mind", when: "bed", min: 10, tiny: "One quiet minute" },
+  { title: "Tidy my room", area: "home", when: "afternoon", min: 10, tiny: "Put away five things", check: "photo" },
+  { title: "Practice a skill", area: "work", when: "evening", min: 30, tiny: "Open it and do one thing" },
+  { title: "Talk to someone I love", area: "social", when: "evening", min: 20, tiny: "Send one real message" },
+];
+/** Turns a picked idea, or something the user typed, into a habit. */
+export function fromIdea(x, n = 0) {
+  const full = x.min || 15;
+  const h = { ...habit(x.title, x.area || "mind", { proof: x.check || "none" }), ...(x.count ? {} : timing(x.when || "morning", n)), strict: !!x.strict && !!x.check,
+    cadence: x.days && x.days.length && x.days.length < 7 ? { type: "days", days: x.days } : { type: "daily" } };
+  h.sizes = defaultSizes({ ...h, durationMin: full });
+  h.sizes.M.what = x.tiny || (full <= 5 ? "" : "Just start it");
+  if (x.check === "workout") h.workout = structuredClone(STARTER);
+  if (x.count) h.count = { ...x.count };
+  return h;
+}
+
 export function starterState() {
   const job = { id: uid(), name: "Part-time job (3 to 11 PM)", wake: "07:00", sleep: "00:00" };
   const free = { id: uid(), name: "School only", wake: "06:00", sleep: "22:30" };
@@ -133,6 +177,7 @@ export function normalize(data) {
   data.tasks ||= [];
   data.plans ||= [];
   data.reviews ||= {};
+  data.counts ||= {}; // dayKey -> { habitId: [times] } for habits counted all day
   data.settings = { travelMin: 90, bufferMin: 15, readyMin: 60, lunchMin: 45, studyMin: 60, studyMax: 180, sleepGoal: 480, freeMin: 45, dayEnd: "03:00", semStart: "", semEnd: "", ...data.settings };
   data.settings.jeep = { name: "STEADY", paint: "red", ...data.settings.jeep };
   for (const h of data.habits) if (!h.sizes) {
@@ -144,6 +189,20 @@ export function normalize(data) {
     data.settings.countedWorkouts = true;
     for (const h of data.habits) if (h.label === "EXERCISE" && !h.workout) { h.workout = structuredClone(STARTER); h.proof = { ...h.proof, type: "workout" }; }
   }
+  // Strict, passes and the water counter arrived together. Runs once for people who already had habits.
+  const set = data.settings;
+  set.setup ??= true;
+  if (!set.strictReady) {
+    set.strictReady = true;
+    const old = data.habits.some((h) => h.strict === undefined);
+    for (const h of data.habits) {
+      h.strict ??= h.proof.type === "workout";
+      if (h.label === "WATER" && !h.count) { h.count = { goal: 8, unit: "glasses", gap: 30 }; h.strict = false; }
+    }
+    if (old) set.askStrict = true; // Today asks once which habits should be strict
+  }
+  for (const h of data.habits) h.strict ??= false;
+  set.passes ??= 3;
   return data;
 }
 
@@ -163,6 +222,7 @@ export function defaultSizes(h) {
 
 /** Which size a habit has on a date: your own pick, then a hard day, then a comeback after a miss, then the mode's size. */
 export function sizeFor(h, date) {
+  if (isTiny(h)) return "F";
   const key = dayKey(date), log = S().logs.find((l) => l.habitId === h.id && l.date === key);
   if (log && log.size) return log.size;
   const o = overrideFor(date) || {};
@@ -170,6 +230,33 @@ export function sizeFor(h, date) {
   if (o.hard || comeback(h, date)) return "M";
   return autoSize(h, date) || profileFor(date).size || "F";
 }
+/** Five minutes or less is one tap, without sizes. */
+export const isTiny = (h) => !h.count && !checkOf(h) && h.sizes.F.min <= 5;
+/** How the camera checks a strict habit, or null. Only things a camera can really show. */
+export const CHECKS = { workout: "Count my workout", photo: "Live photo", selfie: "Live selfie" };
+export const checkOf = (h) => (h.strict && !h.count && CHECKS[h.proof.type] ? h.proof.type : null);
+
+// ---------- counted all day, like glasses of water ----------
+export const countOf = (h, date) => ((S().counts[dayKey(date)] || {})[h.id] || []).length;
+/** How many make each size: 4, 6 and 8 for a goal of 8. */
+export const marks = (h) => ({ F: h.count.goal, S: Math.max(1, Math.ceil(h.count.goal * 0.75)), M: Math.max(1, Math.ceil(h.count.goal / 2)) });
+export const countersOn = (date) => S().habits.filter((h) => h.count && isDue(h, date));
+/** Minutes until the next one may be added, 0 when it is fine now. */
+export function waitFor(h, date, now = Date.now()) {
+  const list = (S().counts[dayKey(date)] || {})[h.id] || [], last = Math.max(0, ...list);
+  return last ? Math.max(0, Math.ceil((last + h.count.gap * 60000 - now) / 60000)) : 0;
+}
+/** Add n. The check-in appears at the minimum and grows with the count. */
+export function addCount(h, date, n = 1, now = Date.now()) {
+  const key = dayKey(date), day = (S().counts[key] ||= {}), list = (day[h.id] ||= []);
+  for (let i = 0; i < n && list.length < h.count.goal; i++) list.push(now);
+  const m = marks(h), c = list.length, size = c >= m.F ? "F" : c >= m.S ? "S" : c >= m.M ? "M" : null;
+  if (!size) return;
+  const log = S().logs.find((l) => l.habitId === h.id && l.date === key);
+  if (log) log.size = size;
+  else S().logs.push({ id: uid(), habitId: h.id, date: key, at: now, size, min: 0, answer: "", proofId: null, hash: null, code: null, checks: null, status: "ok", verified: false });
+}
+
 export const lenOn = (h, date) => h.sizes[sizeFor(h, date)].min;
 
 /** True when the last time this habit was due, it was missed. Only matters today. */
@@ -195,6 +282,32 @@ export function snapshotToday() {
   const wk = dayKey(weekStart(d)), old = dayKey(addDays(d, -70));
   S().moves = { ...Object.fromEntries(Object.entries(S().moves || {}).filter(([k]) => k > old)), [wk]: weekPlan(d).moves };
   S().days[key] = { date: key, ...S().days[key], due: S().habits.filter((h) => h.cadence.type !== "weekly" && isDue(h, d)).map((h) => h.id) };
+  S().days[key].good = dayResult(d).good;
+  // a used pass comes back after every 7 good days, in total, not in a row
+  const set = S().settings, good = goodDays();
+  if (set.passes >= PASSES) set.passMark = good;
+  while (set.passes < PASSES && good - (set.passMark ?? good) >= PASS_DAYS) { set.passes++; set.passMark += PASS_DAYS; }
+  set.passMark ??= good;
+}
+
+// ---------- "Not today" passes ----------
+export const PASSES = 3, PASS_DAYS = 7;
+export const passesLeft = () => S().settings.passes;
+/** Good days still needed before a pass comes back, 0 when none is missing. */
+export const passIn = () => (passesLeft() >= PASSES ? 0 : Math.max(1, PASS_DAYS - (goodDays() - (S().settings.passMark ?? goodDays()))));
+export function usePass(h, date) {
+  const set = S().settings, key = dayKey(date), o = (S().overrides[key] ||= {});
+  if (set.passes < 1 || (o.skip || []).includes(h.id)) return false;
+  if (set.passes >= PASSES) set.passMark = goodDays();
+  set.passes--;
+  o.skip = [...(o.skip || []), h.id];
+  return true;
+}
+export function returnPass(h, date) {
+  const o = S().overrides[dayKey(date)] || {};
+  if (!(o.skip || []).includes(h.id)) return;
+  o.skip = o.skip.filter((x) => x !== h.id);
+  S().settings.passes = Math.min(PASSES, S().settings.passes + 1);
 }
 
 /** Done days out of due days, looking back. Today only counts once it is done. */
@@ -216,7 +329,7 @@ export function consistency(h, days = 30) {
 
 /** After two weeks: 80% or more offers a bigger habit, under 50% a smaller one. You decide. */
 export function offerFor(h) {
-  if (!h.active || h.cadence.type === "weekly" || dayDiff(dayKey(new Date(h.createdAt || 0)), dayKey(currentDay())) < 14) return null;
+  if (!h.active || h.count || h.cadence.type === "weekly" || dayDiff(dayKey(new Date(h.createdAt || 0)), dayKey(currentDay())) < 14) return null;
   if (h.offerAt && dayDiff(h.offerAt, dayKey(currentDay())) < 14) return null;
   const c = consistency(h, 14), pct = c.done / c.due, now = h.sizes.F.min;
   if (c.due < 4) return null;
@@ -236,7 +349,7 @@ export async function load() {
   } catch (e) {
     console.warn("load failed", e);
   }
-  state.data = normalize(data || starterState());
+  state.data = normalize(data || (window.previewMode ? starterState() : newState()));
   if (!data) await save();
   return state.data;
 }
@@ -459,7 +572,7 @@ function reservedFor(date) {
   const lunch = lunchFor(date);
   const out = lunch ? [{ ...lunch, name: "lunch" }] : [];
   for (const h of S().habits) {
-    if (!isDue(h, date)) continue;
+    if (h.count || !isDue(h, date)) continue;
     const pinned = !!ownTime(h, date) || !isAuto(h);
     const at = habitMinutes(h, date);
     if (pinned) out.push({ from: at, to: at + lenOn(h, date), name: h.title });
@@ -678,7 +791,7 @@ function moveAway(h, date, days, W, o) {
 
 function shrink(h, date, W) {
   const now = sizeFor(h, date), next = { F: "S", S: "M" }[now], key = dayKey(date);
-  if (!next || h.sizes[next].min >= h.sizes[now].min) return false;
+  if (!next || isTiny(h) || h.sizes[next].min >= h.sizes[now].min) return false;
   (W.sizes[key] ||= {})[h.id] = next;
   return true;
 }
@@ -694,7 +807,7 @@ export function fullDay(date) {
 /** Plan one day: every due habit gets the free time closest to its usual time.
  *  Returns [{ h, at, from, moved, why, clash, noFit }] sorted by time. */
 export function planDay(date) {
-  const due = S().habits.filter((h) => isDue(h, date));
+  const due = S().habits.filter((h) => !h.count && isDue(h, date));
   const { wake, sleep } = dayBounds(date);
   const items = due.map((h) => {
     const pinned = !!ownTime(h, date);
@@ -830,6 +943,8 @@ export function isDue(h, date) {
 /** Due by its own days, before any moving. */
 function normallyDue(h, date) {
   if (!appliesOn(h, date)) return false;
+  // a habit added at 1 PM isn't late for 7 AM: its first day starts from when it was added
+  if (h.createdAt && !h.count && dayKey(new Date(h.createdAt)) === dayKey(date) && habitMinutes(h, date) + 30 < nowMin(new Date(h.createdAt))) return isDone(h, date);
   const c = h.cadence;
   if (c.type === "days") return c.days.includes(date.getDay());
   if (c.type === "weekly") return isDone(h, date) || doneInWeek(h, date) < c.times;
@@ -851,6 +966,9 @@ export function timeLabel(t) {
   const dur = h && m ? `${h}h ${m}m` : h ? `${h}h` : `${m}m`;
   return t.mode === "sleep" ? `${dur} before sleep` : `${dur} after waking`;
 }
+
+/** The simple words people chose, when they still describe the timing. */
+export const whenLabel = (h) => (h.auto && h.best && h.time.mode === "wake" && !Object.keys(h.dayTimes || {}).length ? WHENS[h.best] : h.place === "commute" ? WHENS.ride : timeLabel(h.time));
 
 export function dueList(date) {
   return planDay(date);
@@ -890,19 +1008,34 @@ export function dayRecord(date, doneSet = null) {
   return { due: due.length, done: areas.length, areas: [...areas, ...Array(study).fill("study")] };
 }
 
-/** Days when at least 70% of what was due got done. This only ever goes up. */
+/**
+ * How a day went. Good: 70% done, and at least one of them was real work at Short or Full
+ * (a strict habit if any was due, and a camera skip doesn't count). Minimums alone are "kept going".
+ */
+export function dayResult(date) {
+  const key = dayKey(date), r = dayRecord(date), logs = S().logs.filter((l) => l.date === key);
+  const due = S().habits.filter((h) => (h.cadence.type === "weekly" ? isDone(h, date) : wasDue(h, date)));
+  const strict = due.filter((h) => checkOf(h)), solid = due.filter((h) => !isTiny(h));
+  const must = strict.length ? strict : solid.length ? solid : due;
+  const real = logs.some((l) => must.some((h) => h.id === l.habitId) && l.size !== "M" && !(strict.length && l.pass));
+  const enough = r.due > 0 && r.done / r.due >= 0.7;
+  return { ...r, enough, real, strict: strict.length > 0, good: enough && real, need: Math.max(0, Math.ceil(r.due * 0.7) - r.done) };
+}
+
+/** Good days so far. Each day is settled when it happens, so later changes never take one away. */
 export function goodDays() {
-  if (window.previewGood != null) { const r = dayRecord(currentDay()); return window.previewGood + (r.due && r.done / r.due >= 0.7 ? 1 : 0); }
-  if (!S().logs.length) return 0;
-  const byDay = new Map();
-  for (const l of S().logs) (byDay.get(l.date) || byDay.set(l.date, new Set()).get(l.date)).add(l.habitId);
-  let n = 0;
-  for (const [key, set] of byDay) {
-    const r = dayRecord(fromKey(key), set);
-    if (r.due && r.done / r.due >= 0.7) n++;
+  const today = dayKey(currentDay());
+  if (window.previewGood != null) return window.previewGood + (dayResult(currentDay()).good ? 1 : 0);
+  const set = S().settings;
+  if (set.goodBase === undefined) { // days from before: settle them once, with the old rule
+    const byDay = new Map();
+    for (const l of S().logs) if (l.date < today) (byDay.get(l.date) || byDay.set(l.date, new Set()).get(l.date)).add(l.habitId);
+    let n = 0;
+    for (const [key, ids] of byDay) { const r = dayRecord(fromKey(key), ids); if (r.due && r.done / r.due >= 0.7) { n++; S().days[key] = { date: key, ...S().days[key], good: true }; } }
+    const now = dayRecord(currentDay());
+    set.goodBase = Math.max(0, (set.goodDays || 0) - n - (now.due && now.done / now.due >= 0.7 ? 1 : 0)); // days the old total knew about and the logs don't
   }
-  S().settings.goodDays = Math.max(n, S().settings.goodDays || 0);
-  return S().settings.goodDays;
+  return set.goodBase + Object.entries(S().days).filter(([k, d]) => d.good && k !== today).length + (dayResult(currentDay()).good ? 1 : 0);
 }
 
 export function areaScore(area, date) {

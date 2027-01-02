@@ -1,9 +1,9 @@
 // Offline support: keep the app's own files, serve them when there is no internet.
-const CACHE = "steady-v6";
+const CACHE = "steady-v7";
 const TRACK = "steady-track-1"; // the exercise and hand trackers: big, and only fetched when first used
 const FILES = [
   "./", "./index.html", "./css/style.css", "./manifest.webmanifest",
-  "./js/app.js", "./js/model.js", "./js/db.js", "./js/proof.js", "./js/quotes.js", "./js/icons.js", "./js/jeep.js", "./js/push.js", "./js/reps.js", "./js/camera.js", "./js/workout.js",
+  "./js/app.js", "./js/model.js", "./js/db.js", "./js/proof.js", "./js/quotes.js", "./js/icons.js", "./js/jeep.js", "./js/push.js", "./js/reps.js", "./js/camera.js", "./js/workout.js", "./js/setup.js",
   "./fonts/figtree.woff2", "./fonts/passion-400.woff2", "./fonts/passion-700.woff2",
   "./icons/icon-180.png", "./icons/icon-192.png", "./icons/icon-512.png",
 ];

@@ -4,10 +4,13 @@ A routine app for students and working students. Your day is a jeepney route: ev
 
 ## How it works
 
-- **Today** shows one next thing on the signboard, in three sizes (Full, Short, Minimum). All three count.
-- **Hard day** drops everything left to its minimum. The minimum never asks for proof.
+- **Setup** asks for your classes, travel, wake and sleep times, and habits. Nothing is added unless you pick it.
+- **Today** shows one next thing on the signboard, in three sizes (Full, Short, Minimum). Habits of 5 minutes or less are one tap.
+- **Strict** is set per habit. A strict habit needs the camera at every size: counted reps, a live photo or a live selfie. Everything else is one tap. If the camera fails, a strict habit can be finished without it twice a week, but that doesn't count as the strict one for a good day.
+- **Good day** = 70% of the habits due, with at least one at Short or Full (a strict one, if you have any). Only Minimums means you kept going: nothing gained, nothing lost. Good days are never taken away.
+- **Not today** uses a pass. You hold up to 3, and one comes back after every 7 good days in total.
+- **All-day counters** (like 8 glasses of water) have a + button with a set gap between taps.
 - **After a miss** the habit comes back at its minimum size. There are no streaks to lose, only the last 30 days.
-- **Good day** = 70% of the habits due. Good days are never taken away.
 - **Plan** holds your classes, travel, wake and sleep times. Every time can be changed for one day, for every week on that day, or for every day. A time you set never moves.
 
 - **Full days:** classes never move. Habits change time first, then day (in the same week), then size. Settings > Full days turns this off.
@@ -32,6 +35,7 @@ Upload everything in this folder to the repository root and keep the folders. Da
 index.html      page shell
 css/style.css   all styling, light and dark
 js/app.js       screens, forms, actions
+js/setup.js     first-time setup
 js/model.js     data, scheduling and all rules (no screen code)
 js/jeep.js      the jeepney, passengers and parts
 js/push.js      reminders (what to send, turning on and off)

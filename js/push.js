@@ -43,7 +43,12 @@ export function upcoming(now = Date.now()) {
     }
     if (want("habits")) for (const x of M.dueList(d)) if (!x.noFit && !M.isDone(x.h, d)) {
       const s = x.h.sizes[M.sizeFor(x.h, d)], least = x.h.sizes.M.min;
-      add(d, x.at, x.h.title, s.min > least ? `${s.min} min today. Even ${least} min counts.` : `Just ${s.min} min.`, `habit-${key}-${x.h.id}`);
+      add(d, x.at, x.h.title, M.isTiny(x.h) ? "One tap and it's done." : M.checkOf(x.h) ? `${s.min} min today, with the camera.` : s.min > least ? `${s.min} min today. Even ${least} min counts.` : `Just ${s.min} min.`, `habit-${key}-${x.h.id}`);
+    }
+    // all-day counters: at most four nudges, only while behind, none in the last two hours
+    if (want("habits")) for (const h of M.countersOn(d)) {
+      const from = b.wake + 30, to = b.sleep - 120, have = M.countOf(h, d), goal = h.count.goal;
+      for (let q = 1; q <= 4; q++) { const aim = Math.ceil((goal * q) / 4); if (have < aim) add(d, Math.round(from + ((to - from) * q) / 4), h.title, `Try to be at ${aim} of ${goal} ${h.count.unit} by now.`, `count-${key}-${h.id}`); }
     }
     if (want("study")) {
       for (const x of M.studyFor(d)) if (!x.done) add(d, x.from, `Study: ${x.title}`, `${x.len} min planned. Even 5 min counts.`, `study-${key}-${x.from}`);
