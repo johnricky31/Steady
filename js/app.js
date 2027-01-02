@@ -191,7 +191,7 @@ function viewToday() {
     : seats ? `<p class="when">Last stop</p><h2>${on.length === seats ? "Full jeep" : "That's the day"}</h2><p>${on.length} of ${seats} rode with you today. Close it with your evening review, then rest.</p>`
     : D().habits.length ? `<h2>Nothing due today</h2><p>Your next habits are in Plan.</p>` : `<h2>Your jeep is empty</h2><p>Start with one habit so small you could do it half asleep.</p><button class="btn main" data-action="new-habit">Add a habit</button>`}</section>
       ${off ? "" : counters(day)}
-      ${newPart() || asks()}
+      ${(!D().settings.askStrict && newPart()) || asks()}
       ${left.length && !off ? `<section class="todo"><h2>Left today</h2>${left.slice(0, 4).map(row).join("")}${left.length > 4 ? fold("more", `${left.length - 4} more`, "", left.slice(4).map(row).join("")) : ""}</section>` : ""}
     </div>
     <div class="route-col">
